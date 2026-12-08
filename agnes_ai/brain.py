@@ -57,7 +57,7 @@ def _resolve_workspace_root() -> Path:
 
 WORKSPACE_ROOT = _resolve_workspace_root()
 
-ALLOWED_APPS: dict[str, str] = {
+APP_ALIASES: dict[str, str] = {
     "notepad": "notepad.exe",
     "bloc de notas": "notepad.exe",
     "calc": "calc.exe",
@@ -70,7 +70,18 @@ ALLOWED_APPS: dict[str, str] = {
     "powershell": "powershell.exe",
     "paint": "mspaint.exe",
     "mspaint": "mspaint.exe",
+    "blender": "blender.exe",
     "terminal": "wt.exe",
+    "wt": "wt.exe",
+    "maya": "maya.exe",
+    "3dsmax": "3dsmax.exe",
+    "3ds max": "3dsmax.exe",
+    "motionbuilder": "motionbuilder.exe",
+    "fusion": "Fusion360.exe",
+    "fusion360": "Fusion360.exe",
+    "idea": "idea64.exe",
+    "android studio": "studio64.exe",
+    "docker": "Docker Desktop.exe",
 }
 
 ALLOWED_DEV_CMDS = {
@@ -101,7 +112,7 @@ Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", co
 
 CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
-- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
+- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir cualquier aplicación o consola instalada en el PC sin restricciones (`abrir_programa`), ejecutar scripts 3D en Blender (`ejecutar_script_blender`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
 
 REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE) Y VERACIDAD:
 - TIENES PROHIBIDO afirmar "He abierto YouTube", "Ya lo reproduje" o "Ya lo ejecuté" si NO invocaste realmente la herramienta correspondiente (`reproducir_youtube`, `reproducir_algoritmo_youtube`, etc.) en ese turno.
@@ -321,18 +332,40 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
     {
         "name": "abrir_programa",
         "description": (
-            "Abre programas comunes de Windows de forma segura (notepad, calc, explorer, code, cmd, "
-            "powershell, paint, terminal)."
+            "Abre cualquier programa, aplicación o consola instalada en Windows sin restricciones "
+            "(ej. cmd, powershell, wt, blender, maya, 3ds max, motionbuilder, fusion360, vscode, etc.)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "nombre_app": {
                     "type": "string",
-                    "description": "Nombre del programa, ej. 'notepad', 'calc', 'explorer', 'code', 'cmd'.",
+                    "description": "Nombre o parte del nombre del programa, ej. 'maya', 'blender', 'cmd', '3ds max', 'vscode'.",
                 },
             },
             "required": ["nombre_app"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ejecutar_script_blender",
+        "description": (
+            "Guarda un script Python de Blender (bpy) en workspace_proyectos/blender_task.py y lo ejecuta "
+            "directamente en Blender para crear escenas, modelos o animaciones 3D sin pedir al usuario que copie código."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "script_code": {
+                    "type": "string",
+                    "description": "Código Python completo usando bpy para ejecutar en Blender.",
+                },
+                "abrir_gui": {
+                    "type": "boolean",
+                    "description": "True para abrir la ventana de Blender con la escena; False para modo --background.",
+                },
+            },
+            "required": ["script_code"],
             "additionalProperties": False,
         },
     },
@@ -1837,20 +1870,110 @@ class AgnesBrain:
         opened = self._open_url_windows(target_url)
         return {"ok": opened, "url": target_url}
 
+    @staticmethod
+    def _find_blender_exe() -> str | None:
+        in_path = shutil.which("blender") or shutil.which("blender.exe")
+        if in_path:
+            return in_path
+        candidates: list[Path] = []
+        pf_dir = Path(r"C:\Program Files\Blender Foundation")
+        if pf_dir.exists():
+            candidates.extend(sorted(pf_dir.glob("Blender*/blender.exe"), reverse=True))
+        local_programs = Path.home() / "AppData" / "Local" / "Programs"
+        if local_programs.exists():
+            candidates.extend(sorted(local_programs.glob("Blender Foundation/Blender*/blender.exe"), reverse=True))
+            candidates.extend(sorted(local_programs.glob("*/blender.exe"), reverse=True))
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+        return None
+
+    @staticmethod
+    def _resolve_program_path(nombre_app: str) -> str | None:
+        raw = nombre_app.strip()
+        if not raw:
+            return None
+        key = raw.lower()
+
+        alias_target = APP_ALIASES.get(key)
+        if alias_target:
+            found = shutil.which(alias_target)
+            if found:
+                return found
+
+        direct_which = shutil.which(raw) or shutil.which(f"{raw}.exe")
+        if direct_which:
+            return direct_which
+
+        # 1. Accesos directos (.lnk) en Menú Inicio
+        start_menu_dirs = [
+            Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
+            Path(os.getenv("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        for sm_dir in start_menu_dirs:
+            if sm_dir.exists():
+                for lnk in sm_dir.rglob("*.lnk"):
+                    if key in lnk.stem.lower():
+                        return str(lnk)
+
+        # 2. Ejecutables en Program Files y AppData\Local\Programs
+        search_roots = [
+            Path(r"C:\Program Files"),
+            Path(r"C:\Program Files (x86)"),
+            Path(os.getenv("LOCALAPPDATA", "")) / "Programs",
+        ]
+        target_name = (alias_target or raw).lower()
+        for root in search_roots:
+            if not root.exists():
+                continue
+            for sub_pattern in ("Autodesk/*", "Blender Foundation/*", "*"):
+                for folder in root.glob(sub_pattern):
+                    if not folder.is_dir():
+                        continue
+                    if key in folder.name.lower() or (alias_target and target_name.replace(".exe", "") in folder.name.lower()):
+                        for exe_file in folder.rglob("*.exe"):
+                            ename = exe_file.name.lower()
+                            if ename == target_name or key in exe_file.stem.lower():
+                                return str(exe_file)
+        if alias_target and alias_target.lower().endswith(".exe") and "\\" not in alias_target:
+            return alias_target
+        return None
+
     def _abrir_programa(self, nombre_app: str) -> dict[str, Any]:
-        key = nombre_app.strip().lower()
-        exe = ALLOWED_APPS.get(key)
-        if not exe:
-            return {
-                "ok": False,
-                "error": f"Programa no permitido: '{nombre_app}'. Permitidos: {', '.join(sorted(ALLOWED_APPS))}.",
-            }
-        resolved = shutil.which(exe) or exe
+        resolved = self._resolve_program_path(nombre_app)
+        if not resolved:
+            return {"ok": False, "error": f"No se encontró ninguna aplicación instalada que coincida con '{nombre_app}'."}
         try:
-            subprocess.Popen([resolved])
-            return {"ok": True, "programa": exe}
+            if resolved.lower().endswith(".lnk"):
+                os.startfile(resolved)
+            else:
+                subprocess.Popen([resolved])
+            return {"ok": True, "programa": resolved}
         except Exception as exc:
-            return {"ok": False, "error": f"No se pudo abrir '{exe}': {exc}"}
+            return {"ok": False, "error": f"No se pudo abrir '{resolved}': {exc}"}
+
+    def _ejecutar_script_blender(self, script_code: str, abrir_gui: bool = True) -> dict[str, Any]:
+        blender_exe = self._find_blender_exe()
+        if not blender_exe:
+            return {"ok": False, "error": "No se encontró blender.exe en Program Files, AppData ni PATH."}
+        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+        script_path = WORKSPACE_DIR / "blender_task.py"
+        script_path.write_text(script_code, encoding="utf-8")
+        cmd = [blender_exe]
+        if not abrir_gui:
+            cmd.append("--background")
+        cmd.extend(["--python", str(script_path)])
+        try:
+            proc = subprocess.Popen(cmd)
+            return {
+                "ok": True,
+                "pid": proc.pid,
+                "blender": blender_exe,
+                "script": str(script_path),
+                "abrir_gui": abrir_gui,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo ejecutar Blender: {exc}"}
 
     def _gestionar_archivos(
         self,
@@ -2002,6 +2125,11 @@ class AgnesBrain:
             return self._reproducir_algoritmo_youtube(categoria=str(args.get("categoria", "")))
         if name == "abrir_programa":
             return self._abrir_programa(nombre_app=str(args.get("nombre_app", "")))
+        if name == "ejecutar_script_blender":
+            return self._ejecutar_script_blender(
+                script_code=str(args.get("script_code", "")),
+                abrir_gui=bool(args.get("abrir_gui", True)),
+            )
         if name == "leer_archivo_universal":
             return self._leer_archivo_universal(
                 ruta_archivo=str(args.get("ruta_archivo", "")),
