@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -258,6 +259,15 @@ class TelegramBridge:
             send_voice = True
         await self._process_chat(update, text, send_voice=send_voice)
 
+    async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        err = context.error
+        if isinstance(err, (NetworkError, TimedOut)):
+            print(f"[TelegramBridge] Microcorte de red, reintentando: {err}", flush=True)
+        elif isinstance(err, Conflict):
+            print("[TelegramBridge] Conflicto getUpdates: otra instancia activa.", flush=True)
+        else:
+            print(f"[TelegramBridge] Error en handler: {err}", flush=True)
+
     async def _run_async(self) -> None:
         app = Application.builder().token(self.token).build()
         self._app = app
@@ -269,6 +279,7 @@ class TelegramBridge:
         app.add_handler(CallbackQueryHandler(self._on_callback))
         app.add_handler(MessageHandler(filters.VOICE, self._on_voice))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text))
+        app.add_error_handler(self._on_error)
 
         await app.initialize()
         me = await app.bot.get_me()
@@ -280,19 +291,39 @@ class TelegramBridge:
             flush=True,
         )
 
-        # Mantener vivo el loop hasta que el proceso principal termine
-        while True:
-            await asyncio.sleep(3600)
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            try:
+                await app.updater.stop()
+                await app.stop()
+                await app.shutdown()
+            except Exception:
+                pass
 
     def start(self) -> None:
         def _runner() -> None:
-            loop = asyncio.new_event_loop()
-            self._loop = loop
-            asyncio.set_event_loop(loop)
-            try:
-                loop.run_until_complete(self._run_async())
-            except Exception as exc:
-                print(f"[TelegramBridge error] {exc}", flush=True)
+            backoff = 5
+            while True:
+                loop = asyncio.new_event_loop()
+                self._loop = loop
+                asyncio.set_event_loop(loop)
+                try:
+                    loop.run_until_complete(self._run_async())
+                    break
+                except (NetworkError, TimedOut, OSError) as exc:
+                    print(f"[TelegramBridge] Reconectando en {backoff}s tras error de red: {exc}", flush=True)
+                except Exception as exc:
+                    print(f"[TelegramBridge] Error inesperado, reintentando en {backoff}s: {exc}", flush=True)
+                finally:
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+                import time
+                time.sleep(backoff)
+                backoff = min(30, backoff * 2)
 
         self._thread = threading.Thread(target=_runner, daemon=True, name="AgnesTelegramBridge")
         self._thread.start()

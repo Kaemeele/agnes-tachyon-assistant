@@ -1574,8 +1574,33 @@ class AgnesBrain:
                         for it in items
                         if cat_tokens and any(tok in it["title"].lower() for tok in cat_tokens)
                     ]
-                    pool = matched or sorted(items, key=lambda x: x["visits"], reverse=True)[:8]
-                    chosen = random.choice(pool)
+                    is_music_req = not cat or any(
+                        m in cat for m in ("music", "músic", "cancion", "canción", "fondo", "audio")
+                    )
+                    if not matched and is_music_req:
+                        non_music = (
+                            "curso", "tutorial", "clase", "aprende", "noticias",
+                            "review", "podcast", "entrevista", "documental", "instalaci",
+                        )
+                        music_cues = (
+                            "music", "música", "musica", "mix", "ost", "soundtrack",
+                            "lofi", "lo-fi", "electro", "synthwave", "official",
+                            "audio", "remix", "cover", "live", "session", "mv",
+                        )
+                        filtered = [
+                            it
+                            for it in items
+                            if not any(nm in it["title"].lower() for nm in non_music)
+                        ]
+                        music_preferred = [
+                            it
+                            for it in (filtered or items)
+                            if any(mc in it["title"].lower() for mc in music_cues)
+                        ]
+                        pool = music_preferred or filtered or items
+                    else:
+                        pool = matched or sorted(items, key=lambda x: x["visits"], reverse=True)[:8]
+                    chosen = random.choice(pool[:8])
                     vid = chosen["id"]
                     return {
                         "ok": True,

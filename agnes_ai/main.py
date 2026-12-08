@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import sys
@@ -285,7 +286,27 @@ def _prompt_api_key_if_missing() -> None:
             _save_openrouter_key_to_env(entered)
 
 
+_SINGLE_INSTANCE_MUTEX = None
+
+
+def _acquire_single_instance_mutex() -> bool:
+    """Garantiza una única instancia activa en Windows evitando conflictos en Telegram."""
+    global _SINGLE_INSTANCE_MUTEX
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, "Local\\AgnesTachyonAI_SingleInstance_Mutex")
+    if not handle:
+        return True
+    _SINGLE_INSTANCE_MUTEX = handle
+    # ERROR_ALREADY_EXISTS = 183
+    return kernel32.GetLastError() != 183
+
+
 def main() -> int:
+    if not _acquire_single_instance_mutex():
+        print("[AgnesAI] Ya hay una instancia activa ejecutándose.", flush=True)
+        return 0
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     _prompt_api_key_if_missing()
