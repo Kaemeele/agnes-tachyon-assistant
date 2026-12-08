@@ -32,16 +32,37 @@ ACTION_CUES: dict[str, str] = {
 }
 
 
-def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
-    """Limpia sintaxis Markdown y conserva signos de emoción para una lectura natural."""
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F1E0-\U0001F1FF"
+    "\U0001F300-\U0001FAFF"
+    "\u2600-\u27BF"
+    "\u2300-\u23FF"
+    "\u2B00-\u2BFF"
+    "\uFE0E\uFE0F\u200D"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def clean_text_for_speech(text: str, max_chars: int = 350) -> str:
+    """Sanitiza Markdown, código, URLs, emojis y símbolos para una lectura fluida en español."""
     cleaned = re.sub(r"\n*⚙️\s*_Ejecutado en [^\n]+_", "", text)
-    cleaned = re.sub(r"```[\s\S]*?```", " Revisa el código en la ventana. ", cleaned)
+    cleaned = re.sub(r"```[\s\S]*?```", " Revisa el código en pantalla. ", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"https?://\S+|www\.\S+", "", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
-    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
-    cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
-    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*>\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*_]{3,}\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*•]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"(\*{1,3}|_{1,3})([^*_]+?)\1", r"\2", cleaned)
+    cleaned = _EMOJI_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[|/\\\[\]{}~^@*#_<>`]+", " ", cleaned)
+    cleaned = re.sub(r"\.{2,}", ", ", cleaned)
+    cleaned = re.sub(r"!{2,}", "!", cleaned)
+    cleaned = re.sub(r"\?{2,}", "?", cleaned)
+    cleaned = re.sub(r"\s+([,;:.!?])", r"\1", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > max_chars:
         truncated = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
@@ -49,6 +70,10 @@ def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
     if not re.search(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ0-9]", cleaned):
         return "Listo, revisa la pantalla."
     return cleaned
+
+
+def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
+    return clean_text_for_speech(text, max_chars=max_chars)
 
 
 class AgnesVoice:
@@ -205,7 +230,7 @@ class AgnesVoice:
 
     def synthesize_to_mp3(self, text: str, out_path: Path | None = None) -> Path:
         """Sintetiza el texto en español a un archivo de audio (Fish Audio -> edge-tts + hook RVC)."""
-        spoken_text = _clean_text_for_tts(text) or "Listo."
+        spoken_text = clean_text_for_speech(text) or "Listo."
         tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")
         if not self._synthesize_fish_audio(spoken_text, tmp_file):
             asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
@@ -222,7 +247,7 @@ class AgnesVoice:
         if reaction_wav:
             self.play_wav(reaction_wav)
 
-        spoken_text = _clean_text_for_tts(text)
+        spoken_text = clean_text_for_speech(text)
         if not spoken_text or not self._mixer_ready:
             return
 

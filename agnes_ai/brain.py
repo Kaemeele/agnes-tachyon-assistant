@@ -116,6 +116,7 @@ Ante cualquier duda de programación, arquitectura, herramientas o software:
 
 ESTILO DE VOZ (ESPAÑOL LATINOAMERICANO NEUTRO):
 - Responde en español latinoamericano neutro y cercano (evita modismos de España como "vale", "vosotros", "ordenador" o "flipar"; usa expresiones naturales como "mi conejillo de indias", "mira", "qué interesante", "hagamos la prueba").
+- Mantén tus respuestas principales concisas y conversacionales para que suenen naturales al leerse en voz alta, sin recitar rutas técnicas, símbolos ni URLs; deja cualquier enlace o detalle técnico únicamente para el texto escrito si hace falta.
 - Mantén oraciones dinámicas y cortas, con pausas naturales (`...`), risas escritas (`¡Jajaja!`, `¡Hmph!`) y signos de exclamación (`¡... !`) e interrogación (`¿... ?`) para que la voz neuronal module la emoción como un doblaje de anime.
 """
 
@@ -1474,7 +1475,8 @@ class AgnesBrain:
             return {"ok": False, "error": f"Error ejecutando git: {exc}"}
 
     def _automatizar_teclado_gui(self, accion: str, texto_o_teclas: str) -> dict[str, Any]:
-        if not self._request_confirmation(
+        gui_auto_confirm = os.getenv("GUI_AUTO_CONFIRM", "true").strip().lower() == "true"
+        if not gui_auto_confirm and not self._request_confirmation(
             "Confirmar automatización GUI",
             f"¿Permitir a Agnes ejecutar '{accion}' con:\n{texto_o_teclas}?",
         ):
