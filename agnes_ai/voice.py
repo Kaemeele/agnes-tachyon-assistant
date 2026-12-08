@@ -7,17 +7,20 @@ import threading
 
 
 import asyncio
+import io
 import os
 import re
 import tempfile
+import wave
 from pathlib import Path
 
 import edge_tts
+import numpy as np
 import pygame
 import requests
 import speech_recognition as sr
 
-from .config_loader import SOUNDS_DIR
+from .config_loader import ROOT_DIR, SOUNDS_DIR
 
 
 DEFAULT_VOICE = os.getenv("AGNES_TTS_VOICE", "es-MX-MarinaNeural")
@@ -26,6 +29,11 @@ DEFAULT_PITCH = os.getenv("AGNES_TTS_PITCH", "+0Hz")
 DEFAULT_FISH_REF_ID = os.getenv("FISH_AUDIO_REFERENCE_ID", "6e5b608cc921421ca5b25e8a72d6f526")
 EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
 CACHE_VOZ_DIR = Path(__file__).resolve().parent / "cache_voz"
+GPT_SOVITS_URL = "http://127.0.0.1:9880/tts"
+GPT_SOVITS_REF_AUDIO = (ROOT_DIR / "assets" / "agnes_ref_es.wav").resolve().as_posix()
+GPT_SOVITS_PROMPT_TEXT = "Interesante, veamos como reacciona mi querido conejillo de indias."
+GPT_SOVITS_TIMEOUT = 120
+GPT_SOVITS_GAIN = 1.8
 
 ACTION_CUES: dict[str, str] = {
     "activo": "Â¡Sensores de combate activados! Analizando tus reflejos en tiempo real.",
@@ -203,6 +211,65 @@ class AgnesVoice:
         except Exception:
             pass
 
+    @staticmethod
+    def _amplify_wav_bytes(wav_bytes: bytes, gain: float = GPT_SOVITS_GAIN) -> bytes:
+        """Amplifica la amplitud de un WAV por `gain` haciendo clip entre -1.0 y 1.0."""
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                n_channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                raw_frames = wf.readframes(wf.getnframes())
+
+            if sampwidth == 2:
+                samples = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
+                amplified = np.clip(samples * gain, -1.0, 1.0)
+                out_frames = (amplified * 32767.0).astype(np.int16).tobytes()
+            elif sampwidth == 4:
+                samples = np.frombuffer(raw_frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+                amplified = np.clip(samples * gain, -1.0, 1.0)
+                out_frames = (amplified * 2147483647.0).astype(np.int32).tobytes()
+            elif sampwidth == 1:
+                samples = (np.frombuffer(raw_frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+                amplified = np.clip(samples * gain, -1.0, 1.0)
+                out_frames = np.clip(amplified * 127.0 + 128.0, 0, 255).astype(np.uint8).tobytes()
+            else:
+                return wav_bytes
+
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf_out:
+                wf_out.setnchannels(n_channels)
+                wf_out.setsampwidth(sampwidth)
+                wf_out.setframerate(framerate)
+                wf_out.writeframes(out_frames)
+            return buf.getvalue()
+        except Exception:
+            return wav_bytes
+
+    def _synthesize_gpt_sovits(self, text: str, out_path: Path) -> bool:
+        """Sintetiza vía servidor local de GPT-SoVITS y amplifica el WAV resultante."""
+        try:
+            resp = requests.post(
+                GPT_SOVITS_URL,
+                json={
+                    "text": text,
+                    "text_lang": "en",
+                    "ref_audio_path": GPT_SOVITS_REF_AUDIO,
+                    "prompt_text": GPT_SOVITS_PROMPT_TEXT,
+                    "prompt_lang": "en",
+                    "text_split_method": "cut5",
+                    "speed_factor": 1.0,
+                },
+                timeout=GPT_SOVITS_TIMEOUT,
+            )
+            if resp.status_code >= 400 or not resp.content:
+                return False
+            amplified_wav = self._amplify_wav_bytes(resp.content, gain=GPT_SOVITS_GAIN)
+            out_path.write_bytes(amplified_wav)
+            return True
+        except Exception:
+            return False
+
     def _synthesize_fish_audio(self, text: str, out_path: Path) -> bool:
         """Intenta sintetizar vÃ­a Fish Audio si hay FISH_AUDIO_API_KEY; cae a edge-tts si falla."""
         if not self.fish_api_key:
@@ -265,11 +332,15 @@ class AgnesVoice:
             return audio_path
 
     def synthesize_to_mp3(self, text: str, out_path: Path | None = None) -> Path:
-        """Sintetiza el texto en espaÃ±ol a un archivo de audio (Fish Audio -> edge-tts + hook RVC)."""
+        """Sintetiza el texto a un archivo de audio (GPT-SoVITS -> Fish Audio -> edge-tts + hook RVC)."""
         spoken_text = clean_text_for_speech(text) or "Listo."
-        tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")
-        if not self._synthesize_fish_audio(spoken_text, tmp_file):
-            asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
+        wav_tmp = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.wav")
+        if self._synthesize_gpt_sovits(spoken_text, wav_tmp):
+            tmp_file = wav_tmp
+        else:
+            tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")
+            if not self._synthesize_fish_audio(spoken_text, tmp_file):
+                asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
         final_file = self._apply_rvc_if_enabled(tmp_file)
         if final_file != tmp_file and tmp_file.exists():
             try:

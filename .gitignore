@@ -32,3 +32,5 @@ workspace_proyectos/
 
 # Demo web independiente (se sube en su propio repositorio)
 agnes-web-demo/
+
+*.lnk
