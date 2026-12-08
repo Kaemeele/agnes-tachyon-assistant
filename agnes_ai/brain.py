@@ -527,6 +527,34 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "activar_observador_accion",
+        "description": (
+            "Activa o desactiva el Observador de Acción en Tiempo Real (Modo Gamer Fase 2) "
+            "para alertas instantáneas de HP bajo, definitiva lista o daño recibido."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "activo": {
+                    "type": "boolean",
+                    "description": "true para encender el observador, false para apagarlo.",
+                },
+            },
+            "required": ["activo"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "estado_observador_accion",
+        "description": "Consulta si el Observador de Acción en Tiempo Real está activo o inactivo.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "crear_archivo_proyecto",
         "description": (
             "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
@@ -805,12 +833,14 @@ class AgnesBrain:
         self,
         confirm_callback: Callable[[str, str], bool] | None = None,
         hide_pet_callback: Callable[[bool], None] | None = None,
+        observer_control_callback: Callable[[str, bool | None], dict[str, Any]] | None = None,
     ) -> None:
         self.memory = AgnesMemory()
         self.rag = LocalProjectRAG()
         self.game_copilot = GameCopilot(self)
         self.confirm_callback = confirm_callback
         self.hide_pet_callback = hide_pet_callback
+        self.observer_control_callback = observer_control_callback
         self._attached_files: set[Path] = set()
         self._ask_lock = threading.Lock()
         self._tls = threading.local()
@@ -1894,6 +1924,14 @@ class AgnesBrain:
                 juego=str(args.get("juego", "")),
                 estrategia=str(args.get("regla", "")),
             )
+        if name == "activar_observador_accion":
+            if self.observer_control_callback is None:
+                return {"ok": False, "error": "Observador de acción no conectado en este contexto."}
+            return self.observer_control_callback("set", bool(args.get("activo", True)))
+        if name == "estado_observador_accion":
+            if self.observer_control_callback is None:
+                return {"ok": False, "error": "Observador de acción no conectado en este contexto."}
+            return self.observer_control_callback("status", None)
         if name == "crear_archivo_proyecto":
             return crear_archivo_proyecto(
                 ruta_relativa=str(args.get("ruta_relativa", "")),

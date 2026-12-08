@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .action_observer import ActionObserver
 from .brain import AgnesBrain
 from .config_loader import ROOT_DIR, load_agnes_config
 from .pet_window import AgnesPetWindow, PetState
@@ -106,6 +107,7 @@ class AgnesAppController(QObject):
 
     confirmation_requested = pyqtSignal(str, str, object)
     pet_visibility_requested = pyqtSignal(bool, object)
+    observer_event_received = pyqtSignal(str, str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -114,6 +116,11 @@ class AgnesAppController(QObject):
         self.window = AgnesPetWindow(self.config)
         self._active_threads: list[QThread] = []
         self._active_workers: list[QObject] = []
+
+        self.action_observer = ActionObserver(on_event=self._emit_observer_event)
+        self.observer_event_received.connect(
+            self._handle_observer_event, Qt.ConnectionType.QueuedConnection
+        )
 
         self.confirmation_requested.connect(
             self.window.ask_confirmation, Qt.ConnectionType.QueuedConnection
@@ -126,6 +133,7 @@ class AgnesAppController(QObject):
             self.brain: AgnesBrain | None = AgnesBrain(
                 confirm_callback=self._confirm_action,
                 hide_pet_callback=self._set_pet_hidden,
+                observer_control_callback=self._control_action_observer,
             )
         except Exception as exc:
             self.brain = None
@@ -136,7 +144,13 @@ class AgnesAppController(QObject):
         self.window.mic_requested.connect(self.handle_mic_request)
         self.window.ptt_triggered.connect(self.handle_mic_request)
         self.window.game_analyze_requested.connect(self.handle_game_analysis)
+        self.window.action_observer_toggle_requested.connect(self.toggle_action_observer)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
+
+        # Precarga silenciosa de clips instantáneos para combate (<50ms)
+        threading.Thread(
+            target=self.voice.precache_action_cues, daemon=True, name="AgnesVoicePrecache"
+        ).start()
 
         # Puente móvil de Telegram (opcional si hay token e ID en .env)
         self.telegram_bridge = (
@@ -239,6 +253,27 @@ class AgnesAppController(QObject):
         mic_worker.recognized.connect(self.handle_user_message)
         mic_worker.failed.connect(self._on_brain_error)
         self._run_in_thread(mic_worker)
+
+    def _emit_observer_event(self, cue: str, message: str) -> None:
+        self.observer_event_received.emit(cue, message)
+
+    def _handle_observer_event(self, cue: str, message: str) -> None:
+        self.voice.play_cached_cue(cue)
+        self.window.chat_bar.set_response(f"⚡ {message}")
+        self.window.set_observer_active_ui(self.action_observer.is_running())
+
+    def toggle_action_observer(self) -> None:
+        active = self.action_observer.toggle()
+        self.window.set_observer_active_ui(active)
+
+    def _control_action_observer(self, action: str, target_state: bool | None) -> dict:
+        if action == "set":
+            if target_state:
+                self.action_observer.start()
+            else:
+                self.action_observer.stop()
+            self.window.set_observer_active_ui(self.action_observer.is_running())
+        return {"ok": True, **self.action_observer.status()}
 
     def handle_game_analysis(self) -> None:
         if self.brain is None:

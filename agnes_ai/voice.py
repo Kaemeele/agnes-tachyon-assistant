@@ -21,6 +21,15 @@ DEFAULT_RATE = os.getenv("AGNES_TTS_RATE", "+6%")
 DEFAULT_PITCH = os.getenv("AGNES_TTS_PITCH", "+0Hz")
 DEFAULT_FISH_REF_ID = os.getenv("FISH_AUDIO_REFERENCE_ID", "6e5b608cc921421ca5b25e8a72d6f526")
 EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
+CACHE_VOZ_DIR = Path(__file__).resolve().parent / "cache_voz"
+
+ACTION_CUES: dict[str, str] = {
+    "activo": "¡Sensores de combate activados! Analizando tus reflejos en tiempo real.",
+    "pausado": "Modo de observación en tiempo real desactivado.",
+    "hp_bajo": "¡Cuidado, conejillo de indias! Tu vitalidad está crítica, cúrate ya.",
+    "ultimate_lista": "¡Energía al máximo! Tienes la definitiva lista para liberar.",
+    "daño_recibido": "¡Impacto detectado! Esquiva y reposiciónate.",
+}
 
 
 def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
@@ -62,6 +71,48 @@ class AgnesVoice:
         self._mixer_ready = False
         self._init_mixer()
         self._sfx_cache: dict[str, pygame.mixer.Sound] = {}
+        self._cue_cache: dict[str, pygame.mixer.Sound] = {}
+
+    def precache_action_cues(self) -> dict[str, str]:
+        """Genera una sola vez los clips MP3 cortos para alertas instantáneas de combate."""
+        CACHE_VOZ_DIR.mkdir(parents=True, exist_ok=True)
+        paths: dict[str, str] = {}
+        for cue_name, phrase in ACTION_CUES.items():
+            safe_name = cue_name.replace("ñ", "n")
+            target = CACHE_VOZ_DIR / f"{safe_name}.mp3"
+            if not target.exists() or target.stat().st_size == 0:
+                try:
+                    self.synthesize_to_mp3(phrase, out_path=target)
+                except Exception:
+                    continue
+            if target.exists():
+                paths[cue_name] = str(target)
+        return paths
+
+    def play_cached_cue(self, nombre_cue: str) -> bool:
+        """Reproduce de inmediato (<50ms) un clip cacheado en agnes_ai/cache_voz/."""
+        if not self._mixer_ready:
+            return False
+        safe_name = nombre_cue.replace("ñ", "n")
+        path = CACHE_VOZ_DIR / f"{safe_name}.mp3"
+        if not path.exists():
+            self.precache_action_cues()
+        if not path.exists():
+            return False
+        try:
+            snd = self._cue_cache.get(nombre_cue)
+            if snd is None:
+                snd = pygame.mixer.Sound(str(path))
+                self._cue_cache[nombre_cue] = snd
+            snd.play()
+            return True
+        except Exception:
+            try:
+                pygame.mixer.music.load(str(path))
+                pygame.mixer.music.play()
+                return True
+            except Exception:
+                return False
 
     def set_sfx_muted(self, muted: bool) -> None:
         """Silencia o reactiva los efectos .wav de interacciones físicas."""

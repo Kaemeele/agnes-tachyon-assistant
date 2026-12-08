@@ -261,6 +261,7 @@ class AgnesPetWindow(QWidget):
     mic_requested = pyqtSignal()
     ptt_triggered = pyqtSignal()
     game_analyze_requested = pyqtSignal()
+    action_observer_toggle_requested = pyqtSignal()
 
     def __init__(self, config: AgnesConfig) -> None:
         super().__init__()
@@ -281,6 +282,8 @@ class AgnesPetWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self.setFixedSize(self.win_w, self.win_h)
+        self._observer_active = False
+        self._tray_observer_act: QAction | None = None
         self._ptt_listener = None
         self._start_ptt_listener()
 
@@ -377,7 +380,10 @@ class AgnesPetWindow(QWidget):
         try:
             from pynput import keyboard
 
-            hotkeys: dict[str, object] = {"<f9>": lambda: self.game_analyze_requested.emit()}
+            hotkeys: dict[str, object] = {
+                "<f9>": lambda: self.game_analyze_requested.emit(),
+                "<f10>": lambda: self.action_observer_toggle_requested.emit(),
+            }
             if raw_hotkey:
                 parts = [p.strip() for p in raw_hotkey.split("+") if p.strip()]
                 formatted = "+".join(f"<{p}>" if len(p) > 1 else p for p in parts)
@@ -418,12 +424,15 @@ class AgnesPetWindow(QWidget):
         center_act.triggered.connect(self.bring_to_front_and_center)
         game_act = QAction("🎮 Analizar turno de juego (F9)", self)
         game_act.triggered.connect(self.game_analyze_requested.emit)
+        self._tray_observer_act = QAction(self._observer_menu_text(), self)
+        self._tray_observer_act.triggered.connect(self.action_observer_toggle_requested.emit)
         chat_act = QAction("Abrir / Cerrar Chat", self)
         chat_act.triggered.connect(self.toggle_chat_bar)
         quit_act = QAction("Salir de Agnes AI", self)
         quit_act.triggered.connect(QGuiApplication.quit)
         tray_menu.addAction(center_act)
         tray_menu.addAction(game_act)
+        tray_menu.addAction(self._tray_observer_act)
         tray_menu.addAction(chat_act)
         tray_menu.addSeparator()
         tray_menu.addAction(quit_act)
@@ -431,6 +440,15 @@ class AgnesPetWindow(QWidget):
         self.tray_icon.setContextMenu(tray_menu)
         self.tray_icon.activated.connect(self._on_tray_activated)
         self.tray_icon.show()
+
+    def _observer_menu_text(self) -> str:
+        estado = "Activo" if self._observer_active else "Inactivo"
+        return f"⚡ Observador Acción en Tiempo Real (F10) [{estado}]"
+
+    def set_observer_active_ui(self, active: bool) -> None:
+        self._observer_active = active
+        if self._tray_observer_act is not None:
+            self._tray_observer_act.setText(self._observer_menu_text())
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -705,12 +723,15 @@ class AgnesPetWindow(QWidget):
             center_act.triggered.connect(self.bring_to_front_and_center)
             game_act = QAction("🎮 Analizar turno de juego (F9)", self)
             game_act.triggered.connect(self.game_analyze_requested.emit)
+            obs_act = QAction(self._observer_menu_text(), self)
+            obs_act.triggered.connect(self.action_observer_toggle_requested.emit)
             chat_act = QAction("Abrir / Cerrar Chat", self)
             chat_act.triggered.connect(self.toggle_chat_bar)
             quit_act = QAction("Salir de Agnes AI", self)
             quit_act.triggered.connect(QGuiApplication.quit)
             menu.addAction(center_act)
             menu.addAction(game_act)
+            menu.addAction(obs_act)
             menu.addAction(chat_act)
             menu.addAction(quit_act)
             menu.exec(QCursor.pos())

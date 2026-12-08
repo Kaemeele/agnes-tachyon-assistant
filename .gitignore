@@ -10,8 +10,9 @@ __pycache__/
 .venv/
 venv/
 
-# Audios temporales TTS
+# Audios temporales y caché de voz TTS
 *.mp3
+agnes_ai/cache_voz/
 
 # Compilación y artefactos pesados locales
 build/
