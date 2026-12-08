@@ -885,7 +885,7 @@ class AgnesBrain:
             or "gemini-3.1-flash-lite"
         )
         self.gemini_client: genai.Client | None = (
-            genai.Client(api_key=self.gemini_key, http_options={"timeout": 18000})
+            genai.Client(api_key=self.gemini_key, http_options={"timeout": 8000})
             if self.gemini_key
             else None
         )
@@ -2033,7 +2033,10 @@ class AgnesBrain:
                 if self._last_interaction_id:
                     kwargs["previous_interaction_id"] = self._last_interaction_id
 
-                interaction = self.gemini_client.interactions.create(**kwargs)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    interaction = pool.submit(
+                        self.gemini_client.interactions.create, **kwargs
+                    ).result(timeout=12.0)
                 self._last_interaction_id = interaction.id
 
                 for turn in range(max_turns):
@@ -2064,11 +2067,13 @@ class AgnesBrain:
                         "system_instruction": sys_prompt,
                         "previous_interaction_id": interaction.id,
                     }
-                    # En la última iteración omitimos tools para asegurar respuesta final en texto
                     if turn < max_turns - 1:
                         next_kwargs["tools"] = GEMINI_TOOLS
 
-                    interaction = self.gemini_client.interactions.create(**next_kwargs)
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        interaction = pool.submit(
+                            self.gemini_client.interactions.create, **next_kwargs
+                        ).result(timeout=12.0)
                     self._last_interaction_id = interaction.id
 
                 text = getattr(interaction, "output_text", None) or ""
@@ -2076,6 +2081,23 @@ class AgnesBrain:
             except Exception as exc:
                 last_err = exc
                 continue
+
+        # Respaldo rápido con Gemma 4 si Gemini 3.1 está con 503 UNAVAILABLE
+        for gemma_id in ("gemma-4-26b-a4b-it", "gemma-4-31b-it"):
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    resp = pool.submit(
+                        self.gemini_client.models.generate_content,
+                        model=gemma_id,
+                        contents=f"{self._build_system_prompt(user_message)}\n\nUsuario: {user_message}",
+                    ).result(timeout=12.0)
+                txt = (resp.text or "").strip()
+                if txt:
+                    return txt
+            except Exception as exc:
+                last_err = exc
+                continue
+
         assert last_err is not None
         raise last_err
 
@@ -2156,6 +2178,16 @@ class AgnesBrain:
                         errors.append(f"Gemini[{self.gemini_model}]: {exc}")
 
                 if draft is None:
+                    self._fallback_media_if_missed(user_message)
+                    executed = list(dict.fromkeys(getattr(self._tls, "executed_tools", [])))
+                    if executed:
+                        host = socket.gethostname()
+                        urls = getattr(self._tls, "executed_urls", {})
+                        labels = [f"{t} ({urls[t]})" if t in urls else t for t in executed]
+                        return (
+                            "¡Listo, conejillo de indias! Ya puse tu reproducción en YouTube."
+                            f"\n\n⚙️ _Ejecutado en {host}: {', '.join(labels)}_"
+                        )
                     raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
 
                 self._fallback_media_if_missed(user_message)

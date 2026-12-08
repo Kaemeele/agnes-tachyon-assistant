@@ -176,10 +176,19 @@ class TelegramBridge:
         assert update.message is not None
         _tg_logger.info("Mensaje recibido (user_id=%s): %s", self.allowed_user_id, prompt[:200])
         try:
-            reply = await asyncio.to_thread(
-                self.brain.ask, prompt, self._remote_confirm, send_voice
+            reply = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.brain.ask, prompt, self._remote_confirm, send_voice
+                ),
+                timeout=30.0,
             )
             _tg_logger.info("Respuesta generada (%d chars)", len(reply))
+        except asyncio.TimeoutError:
+            _tg_logger.error("Timeout (>30s) procesando mensaje: %s", prompt[:120])
+            await update.message.reply_text(
+                "⏱️ El modelo tardó demasiado (>30s) por saturación de red. Intenta de nuevo."
+            )
+            return
         except Exception as exc:
             _tg_logger.error("Error en brain.ask: %s\n%s", exc, traceback.format_exc())
             await update.message.reply_text(f"⚠️ Error en el laboratorio: {exc}")
@@ -293,7 +302,7 @@ class TelegramBridge:
             print(f"[TelegramBridge] Error en handler: {err}", flush=True)
 
     async def _run_async(self) -> None:
-        app = Application.builder().token(self.token).build()
+        app = Application.builder().token(self.token).concurrent_updates(True).build()
         self._app = app
 
         app.add_handler(CommandHandler("start", self._cmd_start))
