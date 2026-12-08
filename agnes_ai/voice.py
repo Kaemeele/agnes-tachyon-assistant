@@ -1,4 +1,5 @@
-"""Sistema de audio híbrido: .wav nativos + Fish Audio opcional + edge-tts gratuito + micrófono."""
+﻿import queue
+"""Sistema de audio hÃ­brido: .wav nativos + Fish Audio opcional + edge-tts gratuito + micrÃ³fono."""
 
 from __future__ import annotations
 
@@ -24,11 +25,11 @@ EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
 CACHE_VOZ_DIR = Path(__file__).resolve().parent / "cache_voz"
 
 ACTION_CUES: dict[str, str] = {
-    "activo": "¡Sensores de combate activados! Analizando tus reflejos en tiempo real.",
-    "pausado": "Modo de observación en tiempo real desactivado.",
-    "hp_bajo": "¡Cuidado, conejillo de indias! Tu vitalidad está crítica, cúrate ya.",
-    "ultimate_lista": "¡Energía al máximo! Tienes la definitiva lista para liberar.",
-    "daño_recibido": "¡Impacto detectado! Esquiva y reposiciónate.",
+    "activo": "Â¡Sensores de combate activados! Analizando tus reflejos en tiempo real.",
+    "pausado": "Modo de observaciÃ³n en tiempo real desactivado.",
+    "hp_bajo": "Â¡Cuidado, conejillo de indias! Tu vitalidad estÃ¡ crÃ­tica, cÃºrate ya.",
+    "ultimate_lista": "Â¡EnergÃ­a al mÃ¡ximo! Tienes la definitiva lista para liberar.",
+    "daÃ±o_recibido": "Â¡Impacto detectado! Esquiva y reposiciÃ³nate.",
 }
 
 
@@ -46,16 +47,16 @@ _EMOJI_RE = re.compile(
 
 
 def clean_text_for_speech(text: str, max_chars: int = 350) -> str:
-    """Sanitiza Markdown, código, URLs, emojis y símbolos para una lectura fluida en español."""
-    cleaned = re.sub(r"\n*⚙️\s*_Ejecutado en [^\n]+_", "", text)
-    cleaned = re.sub(r"```[\s\S]*?```", " Revisa el código en pantalla. ", cleaned)
+    """Sanitiza Markdown, cÃ³digo, URLs, emojis y sÃ­mbolos para una lectura fluida en espaÃ±ol."""
+    cleaned = re.sub(r"\n*âš™ï¸\s*_Ejecutado en [^\n]+_", "", text)
+    cleaned = re.sub(r"```[\s\S]*?```", " Revisa el cÃ³digo en pantalla. ", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+|www\.\S+", "", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
     cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"^\s*>\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"^\s*[-*_]{3,}\s*$", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"^\s*[-*•]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*â€¢]\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"(\*{1,3}|_{1,3})([^*_]+?)\1", r"\2", cleaned)
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[|/\\\[\]{}~^@*#_<>`]+", " ", cleaned)
@@ -67,7 +68,7 @@ def clean_text_for_speech(text: str, max_chars: int = 350) -> str:
     if len(cleaned) > max_chars:
         truncated = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
         cleaned = truncated if truncated.endswith((".", "!", "?")) else truncated + "."
-    if not re.search(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ0-9]", cleaned):
+    if not re.search(r"[a-zA-ZÃ¡Ã©Ã­Ã³ÃºÃÃ‰ÃÃ“ÃšÃ±Ã‘0-9]", cleaned):
         return "Listo, revisa la pantalla."
     return cleaned
 
@@ -77,7 +78,7 @@ def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
 
 
 class AgnesVoice:
-    """Reproductor de .wav locales, Fish Audio opcional, edge-tts gratuito y micrófono."""
+    """Reproductor de .wav locales, Fish Audio opcional, edge-tts gratuito y micrÃ³fono."""
 
     def __init__(
         self,
@@ -105,11 +106,11 @@ class AgnesVoice:
         self._cue_cache: dict[str, pygame.mixer.Sound] = {}
 
     def precache_action_cues(self) -> dict[str, str]:
-        """Genera una sola vez los clips MP3 cortos para alertas instantáneas de combate."""
+        """Genera una sola vez los clips MP3 cortos para alertas instantÃ¡neas de combate."""
         CACHE_VOZ_DIR.mkdir(parents=True, exist_ok=True)
         paths: dict[str, str] = {}
         for cue_name, phrase in ACTION_CUES.items():
-            safe_name = cue_name.replace("ñ", "n")
+            safe_name = cue_name.replace("Ã±", "n")
             target = CACHE_VOZ_DIR / f"{safe_name}.mp3"
             if not target.exists() or target.stat().st_size == 0:
                 try:
@@ -124,7 +125,7 @@ class AgnesVoice:
         """Reproduce de inmediato (<50ms) un clip cacheado en agnes_ai/cache_voz/."""
         if not self._mixer_ready:
             return False
-        safe_name = nombre_cue.replace("ñ", "n")
+        safe_name = nombre_cue.replace("Ã±", "n")
         path = CACHE_VOZ_DIR / f"{safe_name}.mp3"
         if not path.exists():
             self.precache_action_cues()
@@ -200,7 +201,7 @@ class AgnesVoice:
             pass
 
     def _synthesize_fish_audio(self, text: str, out_path: Path) -> bool:
-        """Intenta sintetizar vía Fish Audio si hay FISH_AUDIO_API_KEY; cae a edge-tts si falla."""
+        """Intenta sintetizar vÃ­a Fish Audio si hay FISH_AUDIO_API_KEY; cae a edge-tts si falla."""
         if not self.fish_api_key:
             return False
         try:
@@ -243,7 +244,7 @@ class AgnesVoice:
             raise last_err
 
     def _apply_rvc_if_enabled(self, audio_path: Path) -> Path:
-        """Hook RVC: si VOICE_MODE=rvc y RVC_MODEL_PATH apunta a un .pth válido, convierte el timbre."""
+        """Hook RVC: si VOICE_MODE=rvc y RVC_MODEL_PATH apunta a un .pth vÃ¡lido, convierte el timbre."""
         if self.voice_mode != "rvc" or not self.rvc_model_path:
             return audio_path
         model_path = Path(self.rvc_model_path)
@@ -261,7 +262,7 @@ class AgnesVoice:
             return audio_path
 
     def synthesize_to_mp3(self, text: str, out_path: Path | None = None) -> Path:
-        """Sintetiza el texto en español a un archivo de audio (Fish Audio -> edge-tts + hook RVC)."""
+        """Sintetiza el texto en espaÃ±ol a un archivo de audio (Fish Audio -> edge-tts + hook RVC)."""
         spoken_text = clean_text_for_speech(text) or "Listo."
         tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")
         if not self._synthesize_fish_audio(spoken_text, tmp_file):
@@ -301,7 +302,7 @@ class AgnesVoice:
                 break
 
     def speak_blocking(self, text: str, reaction_wav: str | None = None) -> None:
-        """Sintetiza únicamente en español (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""
+        """Sintetiza Ãºnicamente en espaÃ±ol (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""
         if self.sfx_muted:
             return
         if reaction_wav:
@@ -329,7 +330,7 @@ class AgnesVoice:
                     pass
 
     def is_speaking(self) -> bool:
-        """Indica si pygame está reproduciendo voz de Agnes en este momento."""
+        """Indica si pygame estÃ¡ reproduciendo voz de Agnes en este momento."""
         if not self._mixer_ready:
             return False
         try:
@@ -338,7 +339,7 @@ class AgnesVoice:
             return False
 
     def stop_speaking(self) -> None:
-        """Detiene la reproducción actual de voz."""
+        """Detiene la reproducciÃ³n actual de voz."""
         if self._mixer_ready:
             try:
                 pygame.mixer.music.stop()
@@ -346,7 +347,7 @@ class AgnesVoice:
                 pass
 
     def listen_once(self, language: str = "es-ES", timeout: int = 5, phrase_time_limit: int = 15) -> str:
-        """Escucha una frase del micrófono y la transcribe usando reconocimiento gratuito."""
+        """Escucha una frase del micrÃ³fono y la transcribe usando reconocimiento gratuito."""
         recognizer = sr.Recognizer()
         try:
             with sr.Microphone() as source:
@@ -370,5 +371,5 @@ class AgnesVoice:
                 return recognizer.recognize_google(audio, language=language)
             except Exception as exc:
                 raise RuntimeError(
-                    "Micrófono no disponible en este equipo. Puedes seguir usando el chat por texto."
+                    "MicrÃ³fono no disponible en este equipo. Puedes seguir usando el chat por texto."
                 ) from exc
