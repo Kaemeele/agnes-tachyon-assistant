@@ -22,6 +22,7 @@ build/
 dist/
 *.spec
 *.exe
+*.lnk
 AgnesTachyon_Portable/
 
 # Datos de ejecución, bases de datos y proyectos generados
