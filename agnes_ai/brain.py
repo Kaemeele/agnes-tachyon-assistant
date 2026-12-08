@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import csv
+from datetime import datetime
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -93,7 +95,7 @@ Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", co
 
 CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
-- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
+- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
 
 REGLA ESTRICTA DE SOLUCIONES TÉCNICAS:
 Ante cualquier duda de programación, arquitectura, herramientas o software:
@@ -173,6 +175,19 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
     {
         "name": "obtener_ventana_activa",
         "description": "Obtiene el título de la ventana o aplicación activa donde está trabajando el usuario.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "obtener_info_sistema",
+        "description": (
+            "Consulta rápida de solo lectura del hardware del equipo actual: nombre del PC, modelo, "
+            "CPU, RAM total/usada, discos y GPU."
+        ),
         "parameters": {
             "type": "object",
             "properties": {},
@@ -858,6 +873,72 @@ class AgnesBrain:
     def _buscar_en_proyectos(self, consulta: str) -> dict[str, Any]:
         return self.rag.search(consulta)
 
+    def _build_system_prompt(self) -> str:
+        now_str = datetime.now().strftime("%A %d/%m/%Y %H:%M:%S")
+        return f"{SYSTEM_PROMPT}\nCONTEXTO TEMPORAL ACTUAL:\n- Fecha y hora del sistema: {now_str}\n"
+
+    def _obtener_info_sistema(self) -> dict[str, Any]:
+        """Devuelve métricas y especificaciones de hardware del equipo actual sin confirmación."""
+        try:
+            import psutil
+
+            vm = psutil.virtual_memory()
+            disks = []
+            for part in psutil.disk_partitions(all=False):
+                try:
+                    usage = psutil.disk_usage(part.mountpoint)
+                    disks.append(
+                        {
+                            "unidad": part.mountpoint,
+                            "total_gb": round(usage.total / (1024**3), 1),
+                            "libre_gb": round(usage.free / (1024**3), 1),
+                            "uso_pct": usage.percent,
+                        }
+                    )
+                except Exception:
+                    continue
+
+            gpus: list[str] = []
+            pc_model = ""
+            try:
+                ps_out = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join ';'; "
+                        "$cs = Get-CimInstance Win32_ComputerSystem; \"$($cs.Manufacturer) $($cs.Model)\"",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                )
+                lines = [ln.strip() for ln in ps_out.stdout.splitlines() if ln.strip()]
+                if lines:
+                    gpus = [g.strip() for g in lines[0].split(";") if g.strip()]
+                if len(lines) > 1:
+                    pc_model = lines[1]
+            except Exception:
+                pass
+
+            return {
+                "ok": True,
+                "equipo": platform.node(),
+                "modelo_pc": pc_model or "Desconocido",
+                "sistema": platform.platform(),
+                "cpu": platform.processor() or platform.machine(),
+                "nucleos_fisicos": psutil.cpu_count(logical=False),
+                "nucleos_logicos": psutil.cpu_count(logical=True),
+                "cpu_uso_pct": psutil.cpu_percent(interval=0.2),
+                "ram_total_gb": round(vm.total / (1024**3), 1),
+                "ram_usada_gb": round(vm.used / (1024**3), 1),
+                "ram_uso_pct": vm.percent,
+                "gpus": gpus,
+                "discos": disks,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Error leyendo hardware: {exc}"}
+
     def _obtener_ventana_activa(self) -> dict[str, Any]:
         try:
             import pygetwindow as gw
@@ -1083,6 +1164,8 @@ class AgnesBrain:
             return self._buscar_en_proyectos(consulta=str(args.get("consulta", "")))
         if name == "obtener_ventana_activa":
             return self._obtener_ventana_activa()
+        if name == "obtener_info_sistema":
+            return self._obtener_info_sistema()
         if name == "revisar_git_diff":
             return self._revisar_git_diff(carpeta_proyecto=str(args.get("carpeta_proyecto", ".")))
         if name == "automatizar_teclado_gui":
@@ -1137,11 +1220,12 @@ class AgnesBrain:
         max_turns: int = 3,
     ) -> str:
         local_history = list(self._chat_history)
+        local_history[0] = {"role": "system", "content": self._build_system_prompt()}
         local_history.append({"role": "user", "content": user_message})
         if len(local_history) > 21:
             local_history = [local_history[0], *local_history[-20:]]
 
-        for _ in range(max_turns + 1):
+        for _ in range(max_turns):
             resp = client.chat.completions.create(
                 model=model,
                 messages=local_history,
@@ -1186,18 +1270,27 @@ class AgnesBrain:
                     }
                 )
 
+        # Última llamada sin herramientas para garantizar siempre una respuesta útil
+        final_resp = client.chat.completions.create(
+            model=model,
+            messages=local_history,
+            temperature=0.7,
+        )
+        final_text = (final_resp.choices[0].message.content or "").strip()
+        local_history.append({"role": "assistant", "content": final_text})
         self._chat_history = local_history
-        return "Mis cálculos dieron demasiadas vueltas, conejillo de indias. Reformula tu pregunta."
+        return final_text or "Listo, conejillo de indias. Ya procesé la información solicitada."
 
     def _ask_gemini(self, user_message: str, max_turns: int = 3) -> str:
         assert self.gemini_client is not None
         last_err: Exception | None = None
         for model_id in (self.gemini_model, "gemini-3.1-flash-lite"):
             try:
+                sys_prompt = self._build_system_prompt()
                 kwargs: dict[str, Any] = {
                     "model": model_id,
                     "input": user_message,
-                    "system_instruction": SYSTEM_PROMPT,
+                    "system_instruction": sys_prompt,
                     "tools": GEMINI_TOOLS,
                 }
                 if self._last_interaction_id:
@@ -1206,7 +1299,7 @@ class AgnesBrain:
                 interaction = self.gemini_client.interactions.create(**kwargs)
                 self._last_interaction_id = interaction.id
 
-                for _ in range(max_turns):
+                for turn in range(max_turns):
                     fc_steps = [
                         s
                         for s in (getattr(interaction, "steps", None) or [])
@@ -1228,13 +1321,17 @@ class AgnesBrain:
                             }
                         )
 
-                    interaction = self.gemini_client.interactions.create(
-                        model=model_id,
-                        input=tool_results,
-                        system_instruction=SYSTEM_PROMPT,
-                        tools=GEMINI_TOOLS,
-                        previous_interaction_id=interaction.id,
-                    )
+                    next_kwargs: dict[str, Any] = {
+                        "model": model_id,
+                        "input": tool_results,
+                        "system_instruction": sys_prompt,
+                        "previous_interaction_id": interaction.id,
+                    }
+                    # En la última iteración omitimos tools para asegurar respuesta final en texto
+                    if turn < max_turns - 1:
+                        next_kwargs["tools"] = GEMINI_TOOLS
+
+                    interaction = self.gemini_client.interactions.create(**next_kwargs)
                     self._last_interaction_id = interaction.id
 
                 text = getattr(interaction, "output_text", None) or ""

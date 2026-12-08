@@ -271,9 +271,14 @@ class TelegramBridge:
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text))
 
         await app.initialize()
+        me = await app.bot.get_me()
         await app.start()
         assert app.updater is not None
         await app.updater.start_polling(drop_pending_updates=True)
+        print(
+            f"[TelegramBridge] Polling iniciado correctamente (@{me.username}, user_id={self.allowed_user_id})",
+            flush=True,
+        )
 
         # Mantener vivo el loop hasta que el proceso principal termine
         while True:
