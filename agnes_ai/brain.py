@@ -96,7 +96,11 @@ Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", co
 
 CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
-- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
+- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
+
+REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE):
+- Si el usuario dice "pon música", "reproduce un video" o "pon algo de fondo" sin especificar canción o tema, NO busques palabras genéricas como "música". Toma la iniciativa: revisa tus recuerdos/lecciones en `memoria_agnes.db` (`buscar_conocimiento` / preferencias), la hora actual y la ventana activa (`obtener_ventana_activa`, ej. programación/IDE vs descanso) para elegir un género, soundtrack de anime, lo-fi o synthwave concreto, ejecuta `reproducir_youtube` con esa búsqueda específica y cuéntale al usuario qué elegiste reproducir.
+- Si el usuario pide un género o estilo musical concreto, guárdalo en `lecciones_aprendidas` (categoría `preferencias`) o con `guardar_conocimiento` para recordar sus gustos.
 
 REGLA ESTRICTA DE SOLUCIONES TÉCNICAS:
 Ante cualquier duda de programación, arquitectura, herramientas o software:
@@ -267,6 +271,24 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
                 },
             },
             "required": ["url_o_busqueda"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reproducir_youtube",
+        "description": (
+            "Busca un tema o video específico en YouTube y abre directamente el primer resultado "
+            "reproduciéndose (/watch?v=...) en el navegador."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Búsqueda específica de canción, soundtrack, artista o video.",
+                },
+            },
+            "required": ["consulta"],
             "additionalProperties": False,
         },
     },
@@ -1095,14 +1117,25 @@ class AgnesBrain:
             f"de {now.year}, {now:%H:%M:%S}"
         )
         prompt = f"{SYSTEM_PROMPT}\nCONTEXTO TEMPORAL ACTUAL:\n- Fecha y hora del sistema: {now_str}\n"
-        if user_message and self._is_complex_technical_query(user_message):
-            lessons = self.memory.buscar_lecciones(user_message, limit=3)
+        if user_message and (
+            self._is_complex_technical_query(user_message)
+            or self._is_preference_query(user_message)
+        ):
+            lessons = self.memory.buscar_lecciones(
+                f"{user_message} preferencias musica", limit=3
+            )
             if lessons:
                 bullets = "\n".join(
                     f"- [{l['categoria']}] {l['regla_aprendida']}" for l in lessons
                 )
-                prompt += f"\nLECCIONES APRENDIDAS RELEVANTES (aplícalas sin mencionarlas explícitamente):\n{bullets}\n"
+                prompt += f"\nLECCIONES Y PREFERENCIAS APRENDIDAS (aplícalas sin mencionarlas explícitamente):\n{bullets}\n"
         return prompt
+
+    @staticmethod
+    def _is_preference_query(text: str) -> bool:
+        low = text.lower()
+        cues = ("música", "musica", "youtube", "canción", "cancion", "reproduce", "pon ", "fondo", "soundtrack", "lo-fi", "lofi")
+        return any(c in low for c in cues)
 
     @staticmethod
     def _is_complex_technical_query(text: str) -> bool:
@@ -1351,6 +1384,54 @@ class AgnesBrain:
         except Exception as exc:
             return {"ok": False, "error": f"No se pudo completar la búsqueda web: {exc}"}
 
+    @staticmethod
+    def _resolve_youtube_watch_url(consulta: str) -> tuple[str, str | None]:
+        """Consulta resultados de YouTube y extrae el primer videoId orgánico."""
+        search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(
+            consulta.strip()
+        )
+        try:
+            import requests
+
+            resp = requests.get(
+                search_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "es-419,es;q=0.9",
+                },
+                timeout=8,
+            )
+            html = resp.text
+            # Priorizar videoRenderer orgánico para evitar IDs de anuncios
+            match = re.search(
+                r'"videoRenderer":\s*\{.*?"videoId":"([a-zA-Z0-9_-]{11})"',
+                html,
+                flags=re.DOTALL,
+            ) or re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
+            if match:
+                vid = match.group(1)
+                return f"https://www.youtube.com/watch?v={vid}", vid
+        except Exception:
+            pass
+        return search_url, None
+
+    def _reproducir_youtube(self, consulta: str) -> dict[str, Any]:
+        raw = consulta.strip()
+        if not raw:
+            return {"ok": False, "error": "Consulta vacía para YouTube."}
+        target_url, video_id = self._resolve_youtube_watch_url(raw)
+        opened = webbrowser.open(target_url)
+        return {
+            "ok": opened,
+            "consulta": raw,
+            "video_id": video_id,
+            "url": target_url,
+            "reproduccion_directa": video_id is not None,
+        }
+
     def _abrir_navegador(self, url_o_busqueda: str) -> dict[str, Any]:
         raw = url_o_busqueda.strip()
         if not raw:
@@ -1510,6 +1591,8 @@ class AgnesBrain:
             return self._buscar_web(consulta=str(args.get("consulta", "")))
         if name == "abrir_navegador":
             return self._abrir_navegador(url_o_busqueda=str(args.get("url_o_busqueda", "")))
+        if name == "reproducir_youtube":
+            return self._reproducir_youtube(consulta=str(args.get("consulta", "")))
         if name == "abrir_programa":
             return self._abrir_programa(nombre_app=str(args.get("nombre_app", "")))
         if name == "leer_archivo_universal":
@@ -1728,7 +1811,7 @@ class AgnesBrain:
                 if self.enable_debate and not es_voz and (is_technical or len(draft.strip()) < 12):
                     final_reply = self._critica_cruzada(user_message, draft, actor_provider)
 
-                if self._is_user_correction(user_message) or is_technical:
+                if self._is_user_correction(user_message) or is_technical or self._is_preference_query(user_message):
                     threading.Thread(
                         target=self._aprender_de_interaccion,
                         args=(user_message, final_reply),
