@@ -94,6 +94,11 @@ class AgnesVoice:
         self.rvc_model_path = os.getenv("RVC_MODEL_PATH", "").strip()
         self.sfx_muted = False
         self._dance_channel = None
+        self._tts_queue: queue.Queue[str | None] = queue.Queue()
+        self._tts_worker = threading.Thread(
+            target=self._tts_worker_loop, daemon=True, name="AgnesTTSQueue"
+        )
+        self._tts_worker.start()
         self._mixer_ready = False
         self._init_mixer()
         self._sfx_cache: dict[str, pygame.mixer.Sound] = {}
@@ -268,6 +273,32 @@ class AgnesVoice:
             except OSError:
                 pass
         return final_file
+
+    def _tts_worker_loop(self) -> None:
+        while True:
+            sentence = self._tts_queue.get()
+            try:
+                if sentence is None:
+                    break
+                if sentence.strip() and not self.sfx_muted:
+                    self.speak_blocking(sentence)
+            except Exception:
+                pass
+            finally:
+                self._tts_queue.task_done()
+
+    def enqueue_sentence(self, sentence: str) -> None:
+        clean = sentence.strip()
+        if clean and not self.sfx_muted:
+            self._tts_queue.put(clean)
+
+    def clear_tts_queue(self) -> None:
+        while not self._tts_queue.empty():
+            try:
+                self._tts_queue.get_nowait()
+                self._tts_queue.task_done()
+            except queue.Empty:
+                break
 
     def speak_blocking(self, text: str, reaction_wav: str | None = None) -> None:
         """Sintetiza únicamente en español (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""

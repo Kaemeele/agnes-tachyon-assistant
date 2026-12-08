@@ -618,6 +618,13 @@ class AgnesPetWindow(QWidget):
             self.set_state(PetState.EMOTE, anim_name="hover", play_sfx=True)
         super().enterEvent(event)
 
+    def show_thinking_pose(self) -> None:
+        self.last_interaction_ts = time.monotonic()
+        if "idle2" in self.cfg.sprites:
+            self.set_state(PetState.EMOTE, anim_name="idle2", play_sfx=False)
+        else:
+            self.set_state(PetState.EMOTE, play_sfx=False)
+
     def start_talking(self) -> None:
         self.last_interaction_ts = time.monotonic()
         self.set_state(PetState.TALKING, anim_name="emote1", play_sfx=False)

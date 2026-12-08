@@ -84,6 +84,9 @@ APP_ALIASES: dict[str, str] = {
     "docker": "Docker Desktop.exe",
 }
 
+_APP_CACHE: dict[str, str] = {}
+_APP_CACHE_LOCK = threading.Lock()
+
 ALLOWED_DEV_CMDS = {
     "npm",
     "npx",
@@ -953,6 +956,11 @@ class AgnesBrain:
             raise RuntimeError(
                 "Falta OPENROUTER_API_KEY, GROQ_API_KEY o GEMINI_API_KEY en .env."
             )
+
+        if not _APP_CACHE:
+            threading.Thread(
+                target=self._index_installed_apps, daemon=True, name="AgnesAppIndexer"
+            ).start()
 
     def register_attached_file(self, path_str: str) -> None:
         """Autoriza explícitamente la lectura de un archivo adjuntado o arrastrado por el usuario."""
@@ -1889,6 +1897,36 @@ class AgnesBrain:
         return None
 
     @staticmethod
+    def _index_installed_apps() -> None:
+        indexed: dict[str, str] = {}
+        start_menu_dirs = [
+            Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
+            Path(os.getenv("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        for sm_dir in start_menu_dirs:
+            if sm_dir.exists():
+                for lnk in sm_dir.rglob("*.lnk"):
+                    indexed.setdefault(lnk.stem.lower(), str(lnk))
+
+        search_roots = [
+            Path(r"C:\Program Files"),
+            Path(r"C:\Program Files (x86)"),
+            Path(os.getenv("LOCALAPPDATA", "")) / "Programs",
+        ]
+        for root in search_roots:
+            if not root.exists():
+                continue
+            for sub_pattern in ("Autodesk/*", "Blender Foundation/*", "*"):
+                for folder in root.glob(sub_pattern):
+                    if not folder.is_dir():
+                        continue
+                    for exe_file in folder.glob("*.exe"):
+                        indexed.setdefault(exe_file.stem.lower(), str(exe_file))
+
+        with _APP_CACHE_LOCK:
+            _APP_CACHE.update(indexed)
+
+    @staticmethod
     def _resolve_program_path(nombre_app: str) -> str | None:
         raw = nombre_app.strip()
         if not raw:
@@ -1904,6 +1942,14 @@ class AgnesBrain:
         direct_which = shutil.which(raw) or shutil.which(f"{raw}.exe")
         if direct_which:
             return direct_which
+
+        with _APP_CACHE_LOCK:
+            if key in _APP_CACHE:
+                return _APP_CACHE[key]
+            target_stem = (alias_target or raw).lower().removesuffix(".exe")
+            for cached_name, cached_path in _APP_CACHE.items():
+                if key in cached_name or target_stem in cached_name:
+                    return cached_path
 
         # 1. Accesos directos (.lnk) en Menú Inicio
         start_menu_dirs = [
@@ -2188,18 +2234,64 @@ class AgnesBrain:
             )
         return {"ok": False, "error": f"Herramienta desconocida: {name}"}
 
+    @staticmethod
+    def _needs_tools(user_message: str) -> bool:
+        low = user_message.lower()
+        keywords = (
+            "abre", "inicia", "ejecuta", "crea", "archivo", "pantalla",
+            "mira", "blender", "carpeta", "busca", "telegram", "youtube",
+            "reproduce", "git", "código", "codigo", "programa", "ventana",
+            "portapapeles", "captura", "observador", "juego",
+        )
+        return any(k in low for k in keywords)
+
     def _ask_openai_compatible(
         self,
         client: OpenAI,
         model: str,
         user_message: str,
         max_turns: int = 3,
+        on_chunk: Callable[[str], None] | None = None,
+        on_sentence: Callable[[str], None] | None = None,
     ) -> str:
         local_history = list(self._chat_history)
         local_history[0] = {"role": "system", "content": self._build_system_prompt(user_message)}
         local_history.append({"role": "user", "content": user_message})
-        if len(local_history) > 21:
-            local_history = [local_history[0], *local_history[-20:]]
+        if len(local_history) > 9:
+            local_history = [local_history[0], *local_history[-8:]]
+
+        if not self._needs_tools(user_message):
+            stream_resp = client.chat.completions.create(
+                model=model,
+                messages=local_history,
+                temperature=0.7,
+                max_tokens=450,
+                stream=True,
+            )
+            full_chunks: list[str] = []
+            sentence_buf = ""
+            for chunk in stream_resp:
+                delta = ""
+                if chunk.choices and chunk.choices[0].delta:
+                    delta = chunk.choices[0].delta.content or ""
+                if not delta:
+                    continue
+                full_chunks.append(delta)
+                if on_chunk is not None:
+                    on_chunk(delta)
+                sentence_buf += delta
+                parts = re.split(r"(?<=[.!?\n])\s+", sentence_buf)
+                if len(parts) > 1:
+                    for complete in parts[:-1]:
+                        if complete.strip() and on_sentence is not None:
+                            on_sentence(complete.strip())
+                    sentence_buf = parts[-1]
+            if sentence_buf.strip() and on_sentence is not None:
+                on_sentence(sentence_buf.strip())
+            final_text = "".join(full_chunks).strip()
+            local_history.append({"role": "assistant", "content": final_text})
+            self._chat_history = local_history
+            return final_text
 
         for _ in range(max_turns):
             resp = client.chat.completions.create(
@@ -2373,6 +2465,27 @@ class AgnesBrain:
         else:
             self._execute_tool("reproducir_youtube", {"consulta": cleaned})
 
+    def _try_fast_path(self, user_text: str) -> str | None:
+        text = user_text.strip()
+        low = text.lower()
+
+        m_open = re.match(r"^(?:abre|inicia|ejecuta)\s+(.+)$", low)
+        if m_open:
+            app_name = m_open.group(1).strip(" .!?\"'")
+            res = self._abrir_programa(app_name)
+            if res.get("ok"):
+                return f"¡Listo! Abrí `{app_name}` al instante."
+            return f"No pude abrir `{app_name}`: {res.get('error', 'no encontrado')}."
+
+        if re.search(r"\b(baila|pon\s+m[uú]sica|mambo)\b", low):
+            self._reproducir_youtube("umamusume mambo")
+            return "¡A bailar! Ya puse música de Umamusume."
+
+        if re.search(r"\b(silencio|c[aá]llate|callate)\b", low):
+            return "Entendido, me quedo en silencio."
+
+        return None
+
     def ask(
         self,
         user_message: str,
@@ -2380,6 +2493,10 @@ class AgnesBrain:
         es_voz: bool = False,
     ) -> str:
         """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
+        fast_reply = self._try_fast_path(user_message)
+        if fast_reply is not None:
+            return fast_reply
+
         with self._ask_lock:
             self._tls.confirm_callback = confirm_callback
             self._tls.executed_tools = []
