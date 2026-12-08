@@ -495,26 +495,18 @@ class AgnesPetWindow(QWidget):
         self.tray_icon.setToolTip("Agnes Tachyon AI")
 
         tray_menu = QMenu(self)
-        center_act = QAction("Traer Agnes al frente / Centrar", self)
-        center_act.triggered.connect(self.bring_to_front_and_center)
-        game_act = QAction("🎮 Analizar turno de juego (F9)", self)
-        game_act.triggered.connect(self.game_analyze_requested.emit)
-        self._tray_observer_act = QAction(self._observer_menu_text(), self)
-        self._tray_observer_act.triggered.connect(self.action_observer_toggle_requested.emit)
-        self._tray_mic_act = QAction(self._mic_menu_text(), self)
-        self._tray_mic_act.triggered.connect(self.mic_toggle_requested.emit)
-        chat_act = QAction("Abrir / Cerrar Chat", self)
-        chat_act.triggered.connect(self.toggle_chat_bar)
-        quit_act = QAction("Salir de Agnes AI", self)
-        quit_act.triggered.connect(QGuiApplication.quit)
-        tray_menu.addAction(center_act)
-        tray_menu.addAction(self._tray_mic_act)
-        win_act = QAction("🪟 Analizar ventana principal (F7)", self)
-        win_act.triggered.connect(self.main_window_analyze_requested.emit)
-        tray_menu.addAction(win_act)
-        tray_menu.addAction(game_act)
-        tray_menu.addAction(self._tray_observer_act)
-        tray_menu.addAction(chat_act)
+        enable_act = QAction("Habilitar / Mostrar Agnes", self)
+        enable_act.triggered.connect(self.enable_from_background)
+        disable_act = QAction("Deshabilitar (Segundo plano)", self)
+        disable_act.triggered.connect(self.disable_to_background)
+        voice_act = QAction("Silenciar / Activar Voz", self)
+        voice_act.triggered.connect(self.chat_bar.sfx_btn.toggle)
+        quit_act = QAction("Cerrar por completo", self)
+        quit_act.triggered.connect(QApplication.quit)
+
+        tray_menu.addAction(enable_act)
+        tray_menu.addAction(disable_act)
+        tray_menu.addAction(voice_act)
         tray_menu.addSeparator()
         tray_menu.addAction(quit_act)
 
@@ -541,12 +533,26 @@ class AgnesPetWindow(QWidget):
             self._tray_mic_act.setText(self._mic_menu_text())
         self.update()
 
+    def enable_from_background(self) -> None:
+        self.bring_to_front_and_center()
+        if not self._mic_active:
+            self.mic_toggle_requested.emit()
+
+    def disable_to_background(self) -> None:
+        if self.chat_bar.isVisible():
+            self.chat_bar.hide()
+        self.hide()
+        if self._mic_active:
+            self.mic_toggle_requested.emit()
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
-            self.bring_to_front_and_center()
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible():
+                self.disable_to_background()
+            else:
+                self.enable_from_background()
+        elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.enable_from_background()
 
     def ensure_visible_on_screen(self) -> None:
         """Verifica que la ventana esté dentro de la pantalla principal; si no, la centra."""
