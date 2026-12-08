@@ -10,6 +10,7 @@ import io
 import json
 import os
 import platform
+import random
 import re
 import shlex
 import shutil
@@ -96,10 +97,11 @@ Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", co
 
 CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
-- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
+- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
 
 REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE):
-- Si el usuario dice "pon música", "reproduce un video" o "pon algo de fondo" sin especificar canción o tema, NO busques palabras genéricas como "música". Toma la iniciativa: revisa tus recuerdos/lecciones en `memoria_agnes.db` (`buscar_conocimiento` / preferencias), la hora actual y la ventana activa (`obtener_ventana_activa`, ej. programación/IDE vs descanso) para elegir un género, soundtrack de anime, lo-fi o synthwave concreto, ejecuta `reproducir_youtube` con esa búsqueda específica y cuéntale al usuario qué elegiste reproducir.
+- Si el usuario pide un tema, canción o video concreto, usa `reproducir_youtube`.
+- Si el usuario dice "pon algo de mi YouTube", "pon mi algoritmo", "pon música", "reproduce algo que me guste" o "pon algo de fondo" sin especificar un título concreto, NO busques palabras genéricas como "música": usa `reproducir_algoritmo_youtube` (pasando `categoria` si mencionó un estilo como música, anime, tech o gaming) para abrir directamente un video de su propio feed o Mix personalizado de YouTube y cuéntale qué video/mix elegiste.
 - Si el usuario pide un género o estilo musical concreto, guárdalo en `lecciones_aprendidas` (categoría `preferencias`) o con `guardar_conocimiento` para recordar sus gustos.
 
 REGLA ESTRICTA DE SOLUCIONES TÉCNICAS:
@@ -289,6 +291,24 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
                 },
             },
             "required": ["consulta"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reproducir_algoritmo_youtube",
+        "description": (
+            "Reproduce un video o Mix personalizado desde el feed real de YouTube o el historial reciente "
+            "de Chrome/Edge del usuario (ideal cuando pide 'pon algo de mi YouTube', 'pon mi algoritmo' o 'pon música')."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "categoria": {
+                    "type": "string",
+                    "description": "Categoría opcional para filtrar (ej. 'musica', 'anime', 'tech', 'gaming', o vacío).",
+                },
+            },
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -1432,6 +1452,136 @@ class AgnesBrain:
             "reproduccion_directa": video_id is not None,
         }
 
+    @staticmethod
+    def _resolve_algorithm_youtube_url(categoria: str = "") -> dict[str, Any]:
+        """Resuelve un video del feed autenticado (yt-dlp) o Mix RD del historial Chrome/Edge."""
+        import tempfile
+
+        cat = categoria.strip().lower()
+        cat_tokens = [t for t in re.findall(r"\w+", cat) if len(t) >= 3]
+
+        # Nivel 1: Feed autenticado con yt-dlp (cookies de Chrome o Edge)
+        try:
+            import yt_dlp
+
+            for browser in ("chrome", "edge"):
+                entries: list[dict[str, str]] = []
+                ydl_opts = {
+                    "extract_flat": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "playlistend": 15,
+                    "cookiesfrombrowser": (browser,),
+                }
+                for feed_url in (
+                    "https://www.youtube.com/",
+                    "https://www.youtube.com/feed/subscriptions",
+                ):
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(feed_url, download=False)
+                        for ent in (info or {}).get("entries") or []:
+                            vid = str(ent.get("id") or "")
+                            title = str(ent.get("title") or "").strip()
+                            if re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
+                                entries.append({"id": vid, "title": title or vid})
+                    except Exception:
+                        continue
+
+                if entries:
+                    matched = [
+                        e
+                        for e in entries
+                        if cat_tokens and any(tok in e["title"].lower() for tok in cat_tokens)
+                    ]
+                    chosen = random.choice(matched or entries[:15])
+                    return {
+                        "ok": True,
+                        "nivel": "feed_autenticado",
+                        "navegador": browser,
+                        "titulo": chosen["title"],
+                        "video_id": chosen["id"],
+                        "url": f"https://www.youtube.com/watch?v={chosen['id']}",
+                    }
+        except Exception:
+            pass
+
+        # Nivel 2: Fallback con History de Chrome/Edge + YouTube Mix RD
+        local_app = Path(os.getenv("LOCALAPPDATA", ""))
+        history_paths = [
+            ("chrome", local_app / "Google" / "Chrome" / "User Data" / "Default" / "History"),
+            ("edge", local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "History"),
+        ]
+        for browser, hist_path in history_paths:
+            if not hist_path.is_file():
+                continue
+            tmp_hist = Path(tempfile.gettempdir()) / f"agnes_yt_hist_{browser}_{os.getpid()}.db"
+            try:
+                shutil.copy2(hist_path, tmp_hist)
+                with sqlite3.connect(tmp_hist) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT url, title, visit_count
+                        FROM urls
+                        WHERE url LIKE '%youtube.com/watch?v=%'
+                        ORDER BY last_visit_time DESC
+                        LIMIT 30
+                        """
+                    ).fetchall()
+                items: list[dict[str, Any]] = []
+                seen_ids: set[str] = set()
+                for u, t, vc in rows:
+                    m = re.search(r"[?&]v=([a-zA-Z0-9_-]{11})", u or "")
+                    if m and m.group(1) not in seen_ids:
+                        vid = m.group(1)
+                        seen_ids.add(vid)
+                        items.append(
+                            {"id": vid, "title": (t or vid).strip(), "visits": vc or 1}
+                        )
+                if items:
+                    matched = [
+                        it
+                        for it in items
+                        if cat_tokens and any(tok in it["title"].lower() for tok in cat_tokens)
+                    ]
+                    pool = matched or sorted(items, key=lambda x: x["visits"], reverse=True)[:8]
+                    chosen = random.choice(pool)
+                    vid = chosen["id"]
+                    return {
+                        "ok": True,
+                        "nivel": "historial_mix_rd",
+                        "navegador": browser,
+                        "titulo": chosen["title"],
+                        "video_id": vid,
+                        "url": f"https://www.youtube.com/watch?v={vid}&list=RD{vid}",
+                    }
+            except Exception:
+                continue
+            finally:
+                if tmp_hist.exists():
+                    try:
+                        tmp_hist.unlink()
+                    except OSError:
+                        pass
+
+        # Último respaldo: búsqueda directa
+        fallback_q = categoria.strip() or "lofi hip hop radio"
+        url, vid = AgnesBrain._resolve_youtube_watch_url(fallback_q)
+        return {
+            "ok": True,
+            "nivel": "respaldo_busqueda",
+            "navegador": None,
+            "titulo": fallback_q,
+            "video_id": vid,
+            "url": url,
+        }
+
+    def _reproducir_algoritmo_youtube(self, categoria: str = "") -> dict[str, Any]:
+        res = self._resolve_algorithm_youtube_url(categoria)
+        opened = webbrowser.open(res["url"])
+        res["ok"] = bool(opened)
+        return res
+
     def _abrir_navegador(self, url_o_busqueda: str) -> dict[str, Any]:
         raw = url_o_busqueda.strip()
         if not raw:
@@ -1593,6 +1743,8 @@ class AgnesBrain:
             return self._abrir_navegador(url_o_busqueda=str(args.get("url_o_busqueda", "")))
         if name == "reproducir_youtube":
             return self._reproducir_youtube(consulta=str(args.get("consulta", "")))
+        if name == "reproducir_algoritmo_youtube":
+            return self._reproducir_algoritmo_youtube(categoria=str(args.get("categoria", "")))
         if name == "abrir_programa":
             return self._abrir_programa(nombre_app=str(args.get("nombre_app", "")))
         if name == "leer_archivo_universal":
