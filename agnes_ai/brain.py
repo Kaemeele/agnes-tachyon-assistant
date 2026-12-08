@@ -981,6 +981,14 @@ class AgnesBrain:
             os.getenv("OLLAMA_REMOTE_MODEL", "qwen2.5-coder:14b").strip()
             or "qwen2.5-coder:14b"
         )
+        self.ollama_remote_chat_model = (
+            os.getenv("OLLAMA_REMOTE_CHAT_MODEL", "qwen2.5:14b").strip()
+            or "qwen2.5:14b"
+        )
+        self.ollama_remote_reasoning_model = (
+            os.getenv("OLLAMA_REMOTE_REASONING_MODEL", "deepseek-r1:8b").strip()
+            or "deepseek-r1:8b"
+        )
         self.ollama_local_client = OpenAI(
             api_key="ollama",
             base_url=f"{self.ollama_base_url}/v1",
@@ -2367,6 +2375,21 @@ class AgnesBrain:
         )
         return any(k in low for k in keywords)
 
+    def _get_ollama_models(self, base_url: str, timeout: float = 2.0) -> set[str]:
+        """Consulta /api/tags y devuelve los nombres de modelos descargados en el nodo Ollama."""
+        if not base_url:
+            return set()
+        try:
+            req = urllib.request.Request(f"{base_url.rstrip('/')}/api/tags", method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return set()
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                models = data.get("models") or []
+                return {str(m.get("name", "")).strip() for m in models if m.get("name")}
+        except Exception:
+            return set()
+
     def _is_ollama_available(self, base_url: str, timeout: float = 2.0) -> bool:
         """Verifica rápidamente si un nodo Ollama responde en /api/tags."""
         if not base_url:
@@ -2377,6 +2400,36 @@ class AgnesBrain:
                 return resp.status == 200
         except Exception:
             return False
+
+    def _select_remote_ollama_model(
+        self, user_message: str, available_models: set[str]
+    ) -> str | None:
+        """Selecciona el modelo especialista remoto según intención y disponibilidad en /api/tags."""
+        if not available_models:
+            return None
+        q = user_message.lower()
+        code_kw = (
+            "código", "codigo", "script", "python", "javascript", "typescript",
+            "función", "funcion", "clase", "api", "sql", "arquitectura", "refactor",
+            "programa", "html", "css", "react", "json", "regex",
+        )
+        reasoning_kw = (
+            "error", "bug", "depurar", "debug", "traceback", "excepción", "excepcion",
+            "por qué falla", "por que falla", "plan", "planifica", "estrategia",
+            "lógica", "logica", "analiza", "razona", "paso a paso",
+        )
+        if any(k in q for k in code_kw):
+            preferred = self.ollama_remote_model
+        elif any(k in q for k in reasoning_kw):
+            preferred = self.ollama_remote_reasoning_model
+        else:
+            preferred = self.ollama_remote_chat_model
+
+        if preferred in available_models:
+            return preferred
+        if self.ollama_remote_model in available_models:
+            return self.ollama_remote_model
+        return None
 
     def _ask_ollama(
         self,
@@ -2663,20 +2716,23 @@ class AgnesBrain:
                 is_technical = self._is_complex_technical_query(user_message)
 
                 if is_technical:
-                    if self.ollama_remote_client and self._is_ollama_available(
-                        self.ollama_remote_url, timeout=2.0
-                    ):
-                        try:
-                            draft = self._ask_ollama(
-                                self.ollama_remote_client,
-                                self.ollama_remote_model,
-                                user_message,
-                                is_local=False,
-                                max_turns=3,
-                            )
-                            actor_provider = "ollama_remote"
-                        except Exception as exc:
-                            errors.append(f"OllamaRemote[{self.ollama_remote_model}]: {exc}")
+                    if self.ollama_remote_client:
+                        remote_models = self._get_ollama_models(self.ollama_remote_url, timeout=2.0)
+                        chosen_remote = self._select_remote_ollama_model(
+                            user_message, remote_models
+                        )
+                        if chosen_remote:
+                            try:
+                                draft = self._ask_ollama(
+                                    self.ollama_remote_client,
+                                    chosen_remote,
+                                    user_message,
+                                    is_local=False,
+                                    max_turns=3,
+                                )
+                                actor_provider = "ollama_remote"
+                            except Exception as exc:
+                                errors.append(f"OllamaRemote[{chosen_remote}]: {exc}")
 
                     if draft is None and self._is_ollama_available(
                         self.ollama_base_url, timeout=1.5
