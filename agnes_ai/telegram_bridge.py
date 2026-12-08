@@ -161,7 +161,7 @@ class TelegramBridge:
         assert update.message is not None
         try:
             reply = await asyncio.to_thread(
-                self.brain.ask, prompt, self._remote_confirm
+                self.brain.ask, prompt, self._remote_confirm, send_voice
             )
         except Exception as exc:
             await update.message.reply_text(f"⚠️ Error en el laboratorio: {exc}")

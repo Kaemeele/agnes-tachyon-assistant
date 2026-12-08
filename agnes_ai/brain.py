@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import csv
 from datetime import datetime
@@ -425,6 +426,21 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "eliminar_aprendizaje",
+        "description": "Elimina una lección aprendida por su ID de la tabla lecciones_aprendidas.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id_leccion": {
+                    "type": "integer",
+                    "description": "ID numérico de la lección a eliminar.",
+                },
+            },
+            "required": ["id_leccion"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "crear_archivo_proyecto",
         "description": (
             "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
@@ -505,26 +521,66 @@ class AgnesMemory:
         regla = regla_aprendida.strip()
         if not regla:
             return False
+        cat = categoria.strip() or "general"
+        ctx = contexto.strip()[:300]
+        regla_clean = regla[:400]
+
         with sqlite3.connect(self.db_path) as conn:
             exists = conn.execute(
                 "SELECT 1 FROM lecciones_aprendidas WHERE LOWER(regla_aprendida) = LOWER(?)",
-                (regla,),
+                (regla_clean,),
             ).fetchone()
             if exists:
                 return False
+
+            # Deduplicación semántica por contexto/tokens en la misma categoría
+            tokens = [t.lower() for t in re.findall(r"\w+", regla_clean) if len(t) >= 4]
+            if tokens:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens[:6])
+                candidates = conn.execute(
+                    """
+                    SELECT leccion_id, regla_aprendida
+                    FROM lecciones_fts
+                    WHERE lecciones_fts MATCH ? AND LOWER(categoria) = LOWER(?)
+                    ORDER BY bm25(lecciones_fts)
+                    LIMIT 3
+                    """,
+                    (fts_q, cat),
+                ).fetchall()
+                token_set = set(tokens)
+                for lec_id, old_rule in candidates:
+                    old_set = {t.lower() for t in re.findall(r"\w+", old_rule) if len(t) >= 4}
+                    overlap = len(token_set & old_set)
+                    if overlap >= max(2, min(len(token_set), len(old_set)) // 2):
+                        conn.execute(
+                            """
+                            UPDATE lecciones_aprendidas
+                            SET contexto = ?, regla_aprendida = ?, fecha = CURRENT_TIMESTAMP
+                            WHERE id = ?
+                            """,
+                            (ctx, regla_clean, lec_id),
+                        )
+                        conn.execute("DELETE FROM lecciones_fts WHERE leccion_id = ?", (lec_id,))
+                        conn.execute(
+                            "INSERT INTO lecciones_fts (leccion_id, categoria, contexto, regla_aprendida) VALUES (?, ?, ?, ?)",
+                            (lec_id, cat, ctx, regla_clean),
+                        )
+                        conn.commit()
+                        return True
+
             cur = conn.execute(
                 "INSERT INTO lecciones_aprendidas (categoria, contexto, regla_aprendida) VALUES (?, ?, ?)",
-                (categoria.strip() or "general", contexto.strip()[:300], regla[:400]),
+                (cat, ctx, regla_clean),
             )
             conn.execute(
                 "INSERT INTO lecciones_fts (leccion_id, categoria, contexto, regla_aprendida) VALUES (?, ?, ?, ?)",
-                (cur.lastrowid, categoria.strip() or "general", contexto.strip()[:300], regla[:400]),
+                (cur.lastrowid, cat, ctx, regla_clean),
             )
             conn.commit()
         return True
 
     def buscar_lecciones(self, consulta: str, limit: int = 3) -> list[dict[str, Any]]:
-        tokens = re.findall(r"[a-zA-Z0-9_áéíóúÁÉÍÓÚñÑ]+", consulta)
+        tokens = re.findall(r"\w+", consulta)
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             if tokens:
@@ -542,6 +598,15 @@ class AgnesMemory:
                 if rows:
                     return [dict(r) for r in rows]
             return []
+
+    def eliminar_leccion(self, id_leccion: int) -> dict[str, Any]:
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("DELETE FROM lecciones_aprendidas WHERE id = ?", (id_leccion,))
+            conn.execute("DELETE FROM lecciones_fts WHERE leccion_id = ?", (id_leccion,))
+            conn.commit()
+        if cur.rowcount == 0:
+            return {"ok": False, "error": f"No existe la lección con ID {id_leccion}."}
+        return {"ok": True, "mensaje": f"Lección {id_leccion} eliminada."}
 
     def listar_lecciones(self, limit: int = 15) -> dict[str, Any]:
         with sqlite3.connect(self.db_path) as conn:
@@ -1003,8 +1068,13 @@ class AgnesBrain:
         )
         return any(c in low for c in cues)
 
-    def _quick_llm_call(self, prompt: str, exclude_provider: str = "") -> str | None:
-        """Ejecuta una llamada rápida sin herramientas en un proveedor distinto al indicado."""
+    def _quick_llm_call(
+        self,
+        prompt: str,
+        exclude_provider: str = "",
+        timeout_sec: float = 7.0,
+    ) -> str | None:
+        """Ejecuta una llamada rápida sin herramientas con timeout estricto."""
         candidates: list[tuple[str, Any, str]] = []
         if exclude_provider != "groq" and self.groq_client:
             candidates.append(("groq", self.groq_client, self.groq_model))
@@ -1018,7 +1088,11 @@ class AgnesBrain:
         for prov, client, model in candidates:
             try:
                 if prov == "gemini":
-                    resp = client.models.generate_content(model=model, contents=prompt)
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        fut = pool.submit(
+                            client.models.generate_content, model=model, contents=prompt
+                        )
+                        resp = fut.result(timeout=timeout_sec)
                     txt = (resp.text or "").strip()
                     if txt:
                         return txt
@@ -1027,6 +1101,7 @@ class AgnesBrain:
                         model=model,
                         messages=[{"role": "user", "content": prompt}],
                         temperature=0.3,
+                        timeout=timeout_sec,
                     )
                     txt = (resp.choices[0].message.content or "").strip()
                     if txt:
@@ -1036,17 +1111,18 @@ class AgnesBrain:
         return None
 
     def _critica_cruzada(self, user_message: str, draft: str, actor_provider: str) -> str:
-        """Auditoría silenciosa Actor-Critic usando un segundo modelo distinto al Actor."""
+        """Auditoría silenciosa Actor-Critic (timeout 7s) conservando la personalidad de Agnes."""
         critic_prompt = (
-            "Eres un revisor técnico senior y auditor silencioso de Agnes Tachyon. "
-            "Revisa la respuesta borrador para el usuario buscando errores de sintaxis, edge cases, "
-            "comandos peligrosos o innecesarios, y verifica que respete el tono de Agnes (español latinoamericano, "
-            "solución gratuita/Open Source primero).\n"
-            "Devuelve SOLO la respuesta final mejorada y lista para el usuario (sin decir 'como auditor' ni mostrar el borrador).\n\n"
+            "Eres el auditor técnico silencioso de Agnes Tachyon. "
+            "Revisa el borrador buscando errores de sintaxis, edge cases, comandos peligrosos o innecesarios, "
+            "y verifica que priorice soluciones gratuitas/Open Source.\n"
+            "REGLA OBLIGATORIA DE TONO: Conserva intacta la personalidad brillante, excéntrica y teatral de Agnes Tachyon "
+            "en español latinoamericano neutro (ej. '¡Jajaja!', 'mi conejillo de indias', exclamaciones `¡... !`). "
+            "NO la vuelvas robótica ni neutra. Devuelve SOLO la respuesta final mejorada para el usuario.\n\n"
             f"CONSULTA DEL USUARIO:\n{user_message}\n\n"
             f"BORRADOR DEL ACTOR:\n{draft}"
         )
-        refined = self._quick_llm_call(critic_prompt, exclude_provider=actor_provider)
+        refined = self._quick_llm_call(critic_prompt, exclude_provider=actor_provider, timeout_sec=7.0)
         return refined or draft
 
     def _aprender_de_interaccion(self, user_message: str, final_reply: str) -> None:
@@ -1406,6 +1482,8 @@ class AgnesBrain:
             return self.memory.buscar_conocimiento(consulta=str(args.get("consulta", "")))
         if name == "ver_aprendizajes":
             return self.memory.listar_lecciones()
+        if name == "eliminar_aprendizaje":
+            return self.memory.eliminar_leccion(id_leccion=int(args.get("id_leccion", 0)))
         if name == "crear_archivo_proyecto":
             return crear_archivo_proyecto(
                 ruta_relativa=str(args.get("ruta_relativa", "")),
@@ -1547,6 +1625,7 @@ class AgnesBrain:
         self,
         user_message: str,
         confirm_callback: Callable[[str, str], bool] | None = None,
+        es_voz: bool = False,
     ) -> str:
         """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
         with self._ask_lock:
@@ -1588,7 +1667,7 @@ class AgnesBrain:
 
                 final_reply = draft
                 is_technical = self._is_complex_technical_query(user_message)
-                if self.enable_debate and (is_technical or len(draft.strip()) < 12):
+                if self.enable_debate and not es_voz and (is_technical or len(draft.strip()) < 12):
                     final_reply = self._critica_cruzada(user_message, draft, actor_provider)
 
                 if self._is_user_correction(user_message) or is_technical:
