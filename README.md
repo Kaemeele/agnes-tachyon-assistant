@@ -28,6 +28,7 @@ Asistente de escritorio v2.0 con PyQt6, spritesheets nativos (`Release/`), visi�
    POMODORO_MINUTES=90
    TELEGRAM_BOT_TOKEN=
    TELEGRAM_ALLOWED_USER_ID=
+   ENABLE_MULTI_MODEL_DEBATE=true
    ```
    *(Opcional para controlar a Agnes desde el celular por Telegram: crea un bot con `@BotFather` para obtener `TELEGRAM_BOT_TOKEN` y consulta tu ID numérico en `@userinfobot` para `TELEGRAM_ALLOWED_USER_ID`. Solo ese usuario podrá interactuar con tu PC; usa `/pantalla` para ver tu pantalla o `/voz` para recibir notas de voz.)*
 

@@ -412,6 +412,19 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ver_aprendizajes",
+        "description": (
+            "Muestra las lecciones y reglas técnicas que Agnes ha aprendido automáticamente en "
+            "interacciones anteriores."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "crear_archivo_proyecto",
         "description": (
             "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
@@ -464,7 +477,86 @@ class AgnesMemory:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lecciones_aprendidas (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    categoria TEXT NOT NULL,
+                    contexto TEXT NOT NULL,
+                    regla_aprendida TEXT NOT NULL UNIQUE,
+                    fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS lecciones_fts USING fts5(
+                    leccion_id UNINDEXED,
+                    categoria,
+                    contexto,
+                    regla_aprendida,
+                    tokenize='unicode61'
+                )
+                """
+            )
             conn.commit()
+
+    def guardar_leccion(self, categoria: str, contexto: str, regla_aprendida: str) -> bool:
+        regla = regla_aprendida.strip()
+        if not regla:
+            return False
+        with sqlite3.connect(self.db_path) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM lecciones_aprendidas WHERE LOWER(regla_aprendida) = LOWER(?)",
+                (regla,),
+            ).fetchone()
+            if exists:
+                return False
+            cur = conn.execute(
+                "INSERT INTO lecciones_aprendidas (categoria, contexto, regla_aprendida) VALUES (?, ?, ?)",
+                (categoria.strip() or "general", contexto.strip()[:300], regla[:400]),
+            )
+            conn.execute(
+                "INSERT INTO lecciones_fts (leccion_id, categoria, contexto, regla_aprendida) VALUES (?, ?, ?, ?)",
+                (cur.lastrowid, categoria.strip() or "general", contexto.strip()[:300], regla[:400]),
+            )
+            conn.commit()
+        return True
+
+    def buscar_lecciones(self, consulta: str, limit: int = 3) -> list[dict[str, Any]]:
+        tokens = re.findall(r"[a-zA-Z0-9_áéíóúÁÉÍÓÚñÑ]+", consulta)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            if tokens:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens[:8])
+                rows = conn.execute(
+                    """
+                    SELECT categoria, contexto, regla_aprendida
+                    FROM lecciones_fts
+                    WHERE lecciones_fts MATCH ?
+                    ORDER BY bm25(lecciones_fts)
+                    LIMIT ?
+                    """,
+                    (fts_q, limit),
+                ).fetchall()
+                if rows:
+                    return [dict(r) for r in rows]
+            return []
+
+    def listar_lecciones(self, limit: int = 15) -> dict[str, Any]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT id, categoria, contexto, regla_aprendida, fecha
+                FROM lecciones_aprendidas
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        items = [dict(r) for r in rows]
+        return {"ok": True, "total": len(items), "lecciones": items}
 
     def guardar_conocimiento(self, categoria: str, titulo: str, detalle: str) -> dict[str, Any]:
         with sqlite3.connect(self.db_path) as conn:
@@ -606,6 +698,10 @@ class AgnesBrain:
             genai.Client(api_key=self.gemini_key) if self.gemini_key else None
         )
         self._last_interaction_id: str | None = None
+        self.enable_debate = (
+            os.getenv("ENABLE_MULTI_MODEL_DEBATE", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
 
         if not self.openrouter_client and not self.groq_client and not self.gemini_client:
             raise RuntimeError(
@@ -873,9 +969,112 @@ class AgnesBrain:
     def _buscar_en_proyectos(self, consulta: str) -> dict[str, Any]:
         return self.rag.search(consulta)
 
-    def _build_system_prompt(self) -> str:
+    def _build_system_prompt(self, user_message: str = "") -> str:
         now_str = datetime.now().strftime("%A %d/%m/%Y %H:%M:%S")
-        return f"{SYSTEM_PROMPT}\nCONTEXTO TEMPORAL ACTUAL:\n- Fecha y hora del sistema: {now_str}\n"
+        prompt = f"{SYSTEM_PROMPT}\nCONTEXTO TEMPORAL ACTUAL:\n- Fecha y hora del sistema: {now_str}\n"
+        if user_message and self._is_complex_technical_query(user_message):
+            lessons = self.memory.buscar_lecciones(user_message, limit=3)
+            if lessons:
+                bullets = "\n".join(
+                    f"- [{l['categoria']}] {l['regla_aprendida']}" for l in lessons
+                )
+                prompt += f"\nLECCIONES APRENDIDAS RELEVANTES (aplícalas sin mencionarlas explícitamente):\n{bullets}\n"
+        return prompt
+
+    @staticmethod
+    def _is_complex_technical_query(text: str) -> bool:
+        low = text.lower()
+        keywords = (
+            "código", "codigo", "python", "java", "kotlin", "react", "vite", "sql",
+            "bug", "error", "stack", "trace", "arquitectura", "docker", "git", "api",
+            "regex", "función", "funcion", "clase", "refactor", "depurar", "debug",
+            "script", "html", "css", "typescript", "javascript", "vercel", "endpoint",
+            "configurar", "instalar", "compilar", "excepción", "excepcion", "```",
+        )
+        return any(kw in low for kw in keywords) or len(text) > 220
+
+    @staticmethod
+    def _is_user_correction(text: str) -> bool:
+        low = text.lower()
+        cues = (
+            "no, hazlo", "eso está mal", "eso esta mal", "te equivocaste",
+            "recuerda que", "no uses", "siempre usa", "en realidad", "corrige",
+            "mejor usa", "no hagas eso",
+        )
+        return any(c in low for c in cues)
+
+    def _quick_llm_call(self, prompt: str, exclude_provider: str = "") -> str | None:
+        """Ejecuta una llamada rápida sin herramientas en un proveedor distinto al indicado."""
+        candidates: list[tuple[str, Any, str]] = []
+        if exclude_provider != "groq" and self.groq_client:
+            candidates.append(("groq", self.groq_client, self.groq_model))
+        if exclude_provider != "openrouter" and self.openrouter_client:
+            candidates.append(("openrouter", self.openrouter_client, self.openrouter_fallback))
+        if exclude_provider != "gemini" and self.gemini_client:
+            candidates.append(("gemini", self.gemini_client, self.gemini_model))
+        if not candidates and self.openrouter_client:
+            candidates.append(("openrouter", self.openrouter_client, self.openrouter_fallback))
+
+        for prov, client, model in candidates:
+            try:
+                if prov == "gemini":
+                    resp = client.models.generate_content(model=model, contents=prompt)
+                    txt = (resp.text or "").strip()
+                    if txt:
+                        return txt
+                else:
+                    resp = client.chat.completions.create(
+                        model=model,
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=0.3,
+                    )
+                    txt = (resp.choices[0].message.content or "").strip()
+                    if txt:
+                        return txt
+            except Exception:
+                continue
+        return None
+
+    def _critica_cruzada(self, user_message: str, draft: str, actor_provider: str) -> str:
+        """Auditoría silenciosa Actor-Critic usando un segundo modelo distinto al Actor."""
+        critic_prompt = (
+            "Eres un revisor técnico senior y auditor silencioso de Agnes Tachyon. "
+            "Revisa la respuesta borrador para el usuario buscando errores de sintaxis, edge cases, "
+            "comandos peligrosos o innecesarios, y verifica que respete el tono de Agnes (español latinoamericano, "
+            "solución gratuita/Open Source primero).\n"
+            "Devuelve SOLO la respuesta final mejorada y lista para el usuario (sin decir 'como auditor' ni mostrar el borrador).\n\n"
+            f"CONSULTA DEL USUARIO:\n{user_message}\n\n"
+            f"BORRADOR DEL ACTOR:\n{draft}"
+        )
+        refined = self._quick_llm_call(critic_prompt, exclude_provider=actor_provider)
+        return refined or draft
+
+    def _aprender_de_interaccion(self, user_message: str, final_reply: str) -> None:
+        """Extrae en segundo plano 1 regla clara y la guarda sin duplicados en lecciones_aprendidas."""
+        extract_prompt = (
+            "Extrae UNA lección o regla técnica reutilizable en una sola frase clara a partir de esta interacción. "
+            "Responde ÚNICAMENTE en JSON válido con las claves: "
+            '{"categoria": "...", "contexto": "...", "regla_aprendida": "..."}. '
+            'Si no hay ninguna regla útil o corrección que recordar, responde {"regla_aprendida": ""}.\n\n'
+            f"Usuario: {user_message[:600]}\nAgnes: {final_reply[:800]}"
+        )
+        raw = self._quick_llm_call(extract_prompt)
+        if not raw:
+            return
+        try:
+            match = re.search(r"\{[\s\S]*\}", raw)
+            if not match:
+                return
+            data = json.loads(match.group(0))
+            regla = str(data.get("regla_aprendida", "")).strip()
+            if regla:
+                self.memory.guardar_leccion(
+                    categoria=str(data.get("categoria", "tecnica")),
+                    contexto=str(data.get("contexto", user_message[:120])),
+                    regla_aprendida=regla,
+                )
+        except Exception:
+            pass
 
     def _obtener_info_sistema(self) -> dict[str, Any]:
         """Devuelve métricas y especificaciones de hardware del equipo actual sin confirmación."""
@@ -1205,6 +1404,8 @@ class AgnesBrain:
             )
         if name == "buscar_conocimiento":
             return self.memory.buscar_conocimiento(consulta=str(args.get("consulta", "")))
+        if name == "ver_aprendizajes":
+            return self.memory.listar_lecciones()
         if name == "crear_archivo_proyecto":
             return crear_archivo_proyecto(
                 ruta_relativa=str(args.get("ruta_relativa", "")),
@@ -1220,7 +1421,7 @@ class AgnesBrain:
         max_turns: int = 3,
     ) -> str:
         local_history = list(self._chat_history)
-        local_history[0] = {"role": "system", "content": self._build_system_prompt()}
+        local_history[0] = {"role": "system", "content": self._build_system_prompt(user_message)}
         local_history.append({"role": "user", "content": user_message})
         if len(local_history) > 21:
             local_history = [local_history[0], *local_history[-20:]]
@@ -1286,7 +1487,7 @@ class AgnesBrain:
         last_err: Exception | None = None
         for model_id in (self.gemini_model, "gemini-3.1-flash-lite"):
             try:
-                sys_prompt = self._build_system_prompt()
+                sys_prompt = self._build_system_prompt(user_message)
                 kwargs: dict[str, Any] = {
                     "model": model_id,
                     "input": user_message,
@@ -1347,35 +1548,56 @@ class AgnesBrain:
         user_message: str,
         confirm_callback: Callable[[str, str], bool] | None = None,
     ) -> str:
-        """Cadena de ejecución: OpenRouter (free -> nemotron) -> Groq -> Gemini."""
+        """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
         with self._ask_lock:
             self._tls.confirm_callback = confirm_callback
             try:
                 errors: list[str] = []
+                draft: str | None = None
+                actor_provider = ""
 
                 if self.openrouter_client:
                     for model in (self.openrouter_model, self.openrouter_fallback):
                         try:
-                            return self._ask_openai_compatible(
+                            draft = self._ask_openai_compatible(
                                 self.openrouter_client, model, user_message, max_turns=3
                             )
+                            actor_provider = "openrouter"
+                            break
                         except Exception as exc:
                             errors.append(f"OpenRouter[{model}]: {exc}")
 
-                if self.groq_client:
+                if draft is None and self.groq_client:
                     try:
-                        return self._ask_openai_compatible(
+                        draft = self._ask_openai_compatible(
                             self.groq_client, self.groq_model, user_message, max_turns=3
                         )
+                        actor_provider = "groq"
                     except Exception as exc:
                         errors.append(f"Groq[{self.groq_model}]: {exc}")
 
-                if self.gemini_client:
+                if draft is None and self.gemini_client:
                     try:
-                        return self._ask_gemini(user_message, max_turns=3)
+                        draft = self._ask_gemini(user_message, max_turns=3)
+                        actor_provider = "gemini"
                     except Exception as exc:
                         errors.append(f"Gemini[{self.gemini_model}]: {exc}")
 
-                raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
+                if draft is None:
+                    raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
+
+                final_reply = draft
+                is_technical = self._is_complex_technical_query(user_message)
+                if self.enable_debate and (is_technical or len(draft.strip()) < 12):
+                    final_reply = self._critica_cruzada(user_message, draft, actor_provider)
+
+                if self._is_user_correction(user_message) or is_technical:
+                    threading.Thread(
+                        target=self._aprender_de_interaccion,
+                        args=(user_message, final_reply),
+                        daemon=True,
+                    ).start()
+
+                return final_reply
             finally:
                 self._tls.confirm_callback = None
