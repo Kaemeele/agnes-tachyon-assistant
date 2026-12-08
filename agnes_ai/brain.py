@@ -12,6 +12,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -552,6 +553,8 @@ class AgnesBrain:
         self.confirm_callback = confirm_callback
         self.hide_pet_callback = hide_pet_callback
         self._attached_files: set[Path] = set()
+        self._ask_lock = threading.Lock()
+        self._tls = threading.local()
 
         self.openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         self.openrouter_model = (
@@ -772,9 +775,36 @@ class AgnesBrain:
             return {"ok": False, "error": f"Error leyendo archivo: {exc}"}
 
     def _request_confirmation(self, title: str, message: str) -> bool:
-        if self.confirm_callback is None:
+        cb = getattr(self._tls, "confirm_callback", None) or self.confirm_callback
+        if cb is None:
             return False
-        return bool(self.confirm_callback(title, message))
+        return bool(cb(title, message))
+
+    def capture_screen_bytes(self) -> tuple[bytes, int, int]:
+        """Captura la pantalla principal en JPEG (máx. 1280px ancho) ocultando el pet 150ms."""
+        import mss
+        from PIL import Image
+
+        if self.hide_pet_callback:
+            self.hide_pet_callback(True)
+            time.sleep(0.15)
+
+        try:
+            with mss.mss() as sct:
+                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                raw = sct.grab(monitor)
+                img = Image.frombytes("RGB", raw.size, raw.rgb)
+        finally:
+            if self.hide_pet_callback:
+                self.hide_pet_callback(False)
+
+        if img.width > 1280:
+            new_h = int(img.height * (1280 / img.width))
+            img = img.resize((1280, new_h), Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=80)
+        return buf.getvalue(), img.width, img.height
 
     def _capturar_pantalla(self, modo: str = "completa") -> dict[str, Any]:
         if not self.gemini_client:
@@ -783,29 +813,7 @@ class AgnesBrain:
                 "error": "Falta GEMINI_API_KEY en .env para el análisis multimodal de pantalla.",
             }
         try:
-            import mss
-            from PIL import Image
-
-            if self.hide_pet_callback:
-                self.hide_pet_callback(True)
-                time.sleep(0.15)
-
-            try:
-                with mss.mss() as sct:
-                    monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                    raw = sct.grab(monitor)
-                    img = Image.frombytes("RGB", raw.size, raw.rgb)
-            finally:
-                if self.hide_pet_callback:
-                    self.hide_pet_callback(False)
-
-            if img.width > 1280:
-                new_h = int(img.height * (1280 / img.width))
-                img = img.resize((1280, new_h), Image.Resampling.LANCZOS)
-
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=80)
-            jpeg_bytes = buf.getvalue()
+            jpeg_bytes, width, height = self.capture_screen_bytes()
             _b64_preview = base64.b64encode(jpeg_bytes[:24]).decode("ascii")
 
             last_err: Exception | None = None
@@ -821,7 +829,7 @@ class AgnesBrain:
                     return {
                         "ok": True,
                         "modo": modo,
-                        "resolucion": f"{img.width}x{img.height}",
+                        "resolucion": f"{width}x{height}",
                         "preview_b64": _b64_preview,
                         "analisis": (resp.text or "").strip(),
                     }
@@ -1237,31 +1245,40 @@ class AgnesBrain:
         assert last_err is not None
         raise last_err
 
-    def ask(self, user_message: str) -> str:
+    def ask(
+        self,
+        user_message: str,
+        confirm_callback: Callable[[str, str], bool] | None = None,
+    ) -> str:
         """Cadena de ejecución: OpenRouter (free -> nemotron) -> Groq -> Gemini."""
-        errors: list[str] = []
-
-        if self.openrouter_client:
-            for model in (self.openrouter_model, self.openrouter_fallback):
-                try:
-                    return self._ask_openai_compatible(
-                        self.openrouter_client, model, user_message, max_turns=3
-                    )
-                except Exception as exc:
-                    errors.append(f"OpenRouter[{model}]: {exc}")
-
-        if self.groq_client:
+        with self._ask_lock:
+            self._tls.confirm_callback = confirm_callback
             try:
-                return self._ask_openai_compatible(
-                    self.groq_client, self.groq_model, user_message, max_turns=3
-                )
-            except Exception as exc:
-                errors.append(f"Groq[{self.groq_model}]: {exc}")
+                errors: list[str] = []
 
-        if self.gemini_client:
-            try:
-                return self._ask_gemini(user_message, max_turns=3)
-            except Exception as exc:
-                errors.append(f"Gemini[{self.gemini_model}]: {exc}")
+                if self.openrouter_client:
+                    for model in (self.openrouter_model, self.openrouter_fallback):
+                        try:
+                            return self._ask_openai_compatible(
+                                self.openrouter_client, model, user_message, max_turns=3
+                            )
+                        except Exception as exc:
+                            errors.append(f"OpenRouter[{model}]: {exc}")
 
-        raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
+                if self.groq_client:
+                    try:
+                        return self._ask_openai_compatible(
+                            self.groq_client, self.groq_model, user_message, max_turns=3
+                        )
+                    except Exception as exc:
+                        errors.append(f"Groq[{self.groq_model}]: {exc}")
+
+                if self.gemini_client:
+                    try:
+                        return self._ask_gemini(user_message, max_turns=3)
+                    except Exception as exc:
+                        errors.append(f"Gemini[{self.gemini_model}]: {exc}")
+
+                raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
+            finally:
+                self._tls.confirm_callback = None

@@ -151,6 +151,20 @@ class AgnesVoice:
         except Exception:
             return audio_path
 
+    def synthesize_to_mp3(self, text: str, out_path: Path | None = None) -> Path:
+        """Sintetiza el texto en español a un archivo de audio (Fish Audio -> edge-tts + hook RVC)."""
+        spoken_text = _clean_text_for_tts(text) or "Listo."
+        tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")
+        if not self._synthesize_fish_audio(spoken_text, tmp_file):
+            asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
+        final_file = self._apply_rvc_if_enabled(tmp_file)
+        if final_file != tmp_file and tmp_file.exists():
+            try:
+                tmp_file.unlink()
+            except OSError:
+                pass
+        return final_file
+
     def speak_blocking(self, text: str, reaction_wav: str | None = None) -> None:
         """Sintetiza únicamente en español (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""
         if reaction_wav:
@@ -160,12 +174,9 @@ class AgnesVoice:
         if not spoken_text or not self._mixer_ready:
             return
 
-        tmp_file = Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3"
-        final_file = tmp_file
+        final_file: Path | None = None
         try:
-            if not self._synthesize_fish_audio(spoken_text, tmp_file):
-                asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
-            final_file = self._apply_rvc_if_enabled(tmp_file)
+            final_file = self.synthesize_to_mp3(spoken_text)
             pygame.mixer.music.load(str(final_file))
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy():
@@ -174,12 +185,11 @@ class AgnesVoice:
         except Exception:
             pass
         finally:
-            for fpath in {tmp_file, final_file}:
-                if fpath.exists():
-                    try:
-                        fpath.unlink()
-                    except OSError:
-                        pass
+            if final_file and final_file.exists():
+                try:
+                    final_file.unlink()
+                except OSError:
+                    pass
 
     def stop_speaking(self) -> None:
         """Detiene la reproducción actual de voz."""

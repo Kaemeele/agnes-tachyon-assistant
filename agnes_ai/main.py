@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 from .brain import AgnesBrain
 from .config_loader import ROOT_DIR, load_agnes_config
 from .pet_window import AgnesPetWindow, PetState
+from .telegram_bridge import start_telegram_bridge
 from .voice import AgnesVoice
 
 
@@ -113,6 +114,11 @@ class AgnesAppController(QObject):
         self.window.mic_requested.connect(self.handle_mic_request)
         self.window.ptt_triggered.connect(self.handle_mic_request)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
+
+        # Puente móvil de Telegram (opcional si hay token e ID en .env)
+        self.telegram_bridge = (
+            start_telegram_bridge(self.brain, self.voice) if self.brain is not None else None
+        )
 
         # Temporizador Pomodoro / descanso (por defecto 90 minutos)
         pomodoro_min = int(os.getenv("POMODORO_MINUTES", "90") or "0")

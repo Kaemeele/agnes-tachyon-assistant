@@ -26,7 +26,10 @@ Asistente de escritorio v2.0 con PyQt6, spritesheets nativos (`Release/`), visi�
    RVC_MODEL_PATH=C:\ruta\a\tu_modelo_agnes.pth
    PTT_HOTKEY=ctrl+shift+space
    POMODORO_MINUTES=90
+   TELEGRAM_BOT_TOKEN=
+   TELEGRAM_ALLOWED_USER_ID=
    ```
+   *(Opcional para controlar a Agnes desde el celular por Telegram: crea un bot con `@BotFather` para obtener `TELEGRAM_BOT_TOKEN` y consulta tu ID numérico en `@userinfobot` para `TELEGRAM_ALLOWED_USER_ID`. Solo ese usuario podrá interactuar con tu PC; usa `/pantalla` para ver tu pantalla o `/voz` para recibir notas de voz.)*
 
 4. **Ejecutar:**
    - Desde terminal:
