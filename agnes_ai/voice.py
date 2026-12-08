@@ -30,7 +30,7 @@ DEFAULT_FISH_REF_ID = os.getenv("FISH_AUDIO_REFERENCE_ID", "6e5b608cc921421ca5b2
 EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
 CACHE_VOZ_DIR = Path(__file__).resolve().parent / "cache_voz"
 F5_TTS_URL = "http://127.0.0.1:9881/tts"
-F5_TTS_TIMEOUT = 60
+F5_TTS_TIMEOUT = 180
 F5_TTS_GAIN = 1.8
 
 ACTION_CUES: dict[str, str] = {
@@ -244,22 +244,37 @@ class AgnesVoice:
         except Exception:
             return wav_bytes
 
-    def _synthesize_f5_tts(self, text: str, out_path: Path) -> bool:
-        """Sintetiza vía servidor local de F5-TTS y amplifica el WAV resultante."""
+    _kokoro_instance = None
+    _kokoro_lock = threading.Lock()
+
+    @classmethod
+    def _get_kokoro(cls):
+        if cls._kokoro_instance is not None:
+            return cls._kokoro_instance
+        with cls._kokoro_lock:
+            if cls._kokoro_instance is None:
+                from kokoro_onnx import Kokoro
+
+                models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
+                model_path = models_dir / "kokoro-v1.0.onnx"
+                voices_path = models_dir / "voices-v1.0.bin"
+                cls._kokoro_instance = Kokoro(str(model_path), str(voices_path))
+        return cls._kokoro_instance
+
+    def _synthesize_kokoro(self, text: str, out_path: Path) -> bool:
+        """Sintetiza en español local usando Kokoro ONNX en CPU."""
         try:
-            resp = requests.post(
-                F5_TTS_URL,
-                json={"text": text},
-                timeout=F5_TTS_TIMEOUT,
+            import soundfile as sf
+
+            kokoro = self._get_kokoro()
+            samples, sample_rate = kokoro.create(
+                text, voice="ef_dora", speed=1.08, lang="es"
             )
-            if resp.status_code >= 400 or not resp.content:
-                print(f"[TTS Error] F5-TTS HTTP {resp.status_code}: {resp.text[:200]}")
-                return False
-            amplified_wav = self._amplify_wav_bytes(resp.content, gain=F5_TTS_GAIN)
-            out_path.write_bytes(amplified_wav)
+            sf.write(str(out_path), samples, sample_rate)
+            print("[TTS] Usando Kokoro ONNX local", flush=True)
             return True
         except Exception as exc:
-            print(f"[TTS Error] F5-TTS falló ({exc}), usando fallback edge-tts.")
+            print(f"[TTS FALLBACK] Error Kokoro ONNX: {exc}", flush=True)
             return False
 
     def _synthesize_fish_audio(self, text: str, out_path: Path) -> bool:
@@ -327,7 +342,7 @@ class AgnesVoice:
         """Sintetiza el texto en español a un archivo de audio (F5-TTS -> fallback edge-tts + hook RVC)."""
         spoken_text = clean_text_for_speech(text) or "Listo."
         wav_tmp = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.wav")
-        if self._synthesize_f5_tts(spoken_text, wav_tmp):
+        if self._synthesize_kokoro(spoken_text, wav_tmp):
             tmp_file = wav_tmp
         else:
             tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")

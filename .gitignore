@@ -34,3 +34,6 @@ workspace_proyectos/
 agnes-web-demo/
 
 *.lnk
+
+assets/models/*.onnx
+assets/models/*.bin
