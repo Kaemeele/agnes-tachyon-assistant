@@ -69,17 +69,36 @@ class TelegramBridge:
         )
         text = f"🔐 *{title}*\n\n{message}"
 
+        sent_msg_id: int | None = None
+
         async def _send() -> None:
+            nonlocal sent_msg_id
             assert self._app is not None
-            await self._app.bot.send_message(
+            msg = await self._app.bot.send_message(
                 chat_id=self.allowed_user_id,
                 text=text[:3900],
                 reply_markup=keyboard,
             )
+            sent_msg_id = msg.message_id
+
+        async def _expire_buttons() -> None:
+            if sent_msg_id is None or self._app is None:
+                return
+            try:
+                await self._app.bot.edit_message_text(
+                    chat_id=self.allowed_user_id,
+                    message_id=sent_msg_id,
+                    text="⏱️ Tiempo agotado (120s) — acción cancelada automáticamente.",
+                )
+            except Exception:
+                pass
 
         try:
             asyncio.run_coroutine_threadsafe(_send(), self._loop).result(timeout=10)
-            holder["event"].wait(timeout=120)
+            responded = holder["event"].wait(timeout=120)
+            if not responded:
+                asyncio.run_coroutine_threadsafe(_expire_buttons(), self._loop)
+                return False
             return bool(holder["approved"])
         except Exception:
             return False
@@ -177,6 +196,56 @@ class TelegramBridge:
             return
         await self._process_chat(update, prompt, send_voice=True)
 
+    def _transcribe_ogg_bytes(self, ogg_bytes: bytes) -> str:
+        """Transcribe una nota de voz .ogg usando Groq Whisper (si hay clave) o Gemini."""
+        if self.brain.groq_client:
+            try:
+                bio = io.BytesIO(ogg_bytes)
+                bio.name = "voice.ogg"
+                tr = self.brain.groq_client.audio.transcriptions.create(
+                    model="whisper-large-v3-turbo",
+                    file=bio,
+                    language="es",
+                )
+                if getattr(tr, "text", "").strip():
+                    return tr.text.strip()
+            except Exception:
+                pass
+
+        if self.brain.gemini_client:
+            from google.genai import types as genai_types
+
+            for model_id in ("gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite"):
+                try:
+                    resp = self.brain.gemini_client.models.generate_content(
+                        model=model_id,
+                        contents=[
+                            "Transcribe exactamente este audio en español sin agregar comentarios.",
+                            genai_types.Part.from_bytes(data=ogg_bytes, mime_type="audio/ogg"),
+                        ],
+                    )
+                    if (resp.text or "").strip():
+                        return resp.text.strip()
+                except Exception:
+                    continue
+
+        raise RuntimeError(
+            "Configura GROQ_API_KEY o GEMINI_API_KEY en .env para transcribir notas de voz."
+        )
+
+    async def _on_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None or update.message.voice is None:
+            return
+        try:
+            tg_file = await context.bot.get_file(update.message.voice.file_id)
+            buf = io.BytesIO()
+            await tg_file.download_to_memory(out=buf)
+            transcript = await asyncio.to_thread(self._transcribe_ogg_bytes, buf.getvalue())
+            await update.message.reply_text(f"🎙️ Escuché: \"{transcript}\"")
+            await self._process_chat(update, transcript, send_voice=True)
+        except Exception as exc:
+            await update.message.reply_text(f"⚠️ No pude transcribir tu nota de voz: {exc}")
+
     async def _on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or update.message is None:
             return
@@ -198,6 +267,7 @@ class TelegramBridge:
         app.add_handler(CommandHandler("pantalla", self._cmd_pantalla))
         app.add_handler(CommandHandler("voz", self._cmd_voz))
         app.add_handler(CallbackQueryHandler(self._on_callback))
+        app.add_handler(MessageHandler(filters.VOICE, self._on_voice))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text))
 
         await app.initialize()
