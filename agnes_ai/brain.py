@@ -117,6 +117,7 @@ CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
 - Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir cualquier aplicación o consola instalada en el PC sin restricciones (`abrir_programa`), ejecutar scripts 3D en Blender (`ejecutar_script_blender`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
 - Cuando el usuario pida crear o programar un script, programa o proyecto, NUNCA pegues bloques largos de código fuente en el chat ni los leas por voz: usa directamente `crear_archivo_proyecto` para guardar el código funcional en `workspace_proyectos/<nombre_archivo>.py` (o el lenguaje correspondiente) y responde brevemente confirmando la ruta del archivo creado y cómo ejecutarlo.
+- Cuando el usuario pida retomar, reproducir o pausar un video en una ventana específica (ej. "hay una ventana de YouTube pausada"), usa `automatizar_teclado_gui` pasando `window_title` (ej. `"YouTube"`, `"Chrome"`, `"Edge"`) para enfocar esa ventana antes de enviar `k` o `space`; si pide controlar música/video en segundo plano sin especificar ventana, usa `accion="press"` con `texto_o_teclas="playpause"`.
 
 REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE) Y VERACIDAD:
 - TIENES PROHIBIDO afirmar "He abierto YouTube", "Ya lo reproduje" o "Ya lo ejecuté" si NO invocaste realmente la herramienta correspondiente (`reproducir_youtube`, `reproducir_algoritmo_youtube`, etc.) en ese turno.
@@ -241,8 +242,9 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
     {
         "name": "automatizar_teclado_gui",
         "description": (
-            "Escribe texto o envía atajos de teclado (con confirmación obligatoria del usuario). "
-            "accion: 'write' o 'hotkey'."
+            "Escribe texto o envía atajos/teclas de teclado (con confirmación obligatoria del usuario). "
+            "accion: 'write', 'hotkey' o 'press' (soporta 'playpause' para multimedia global). "
+            "Opcionalmente enfoca una ventana por título antes de enviar teclas."
         ),
         "parameters": {
             "type": "object",
@@ -250,11 +252,15 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
                 "accion": {
                     "type": "string",
                     "enum": ["write", "hotkey", "press"],
-                    "description": "Tipo de acción: 'write' para escribir texto, 'hotkey' para atajo (ej. 'ctrl+s'), 'press' para tecla.",
+                    "description": "Tipo de acción: 'write' para escribir texto, 'hotkey' para atajo (ej. 'ctrl+s'), 'press' para tecla (ej. 'k', 'space', 'playpause').",
                 },
                 "texto_o_teclas": {
                     "type": "string",
-                    "description": "Texto a escribir o combinación de teclas separadas por '+' (ej. 'ctrl+s').",
+                    "description": "Texto a escribir, combinación de teclas separadas por '+' (ej. 'ctrl+s'), o tecla individual ('k', 'space', 'playpause').",
+                },
+                "window_title": {
+                    "type": "string",
+                    "description": "Título parcial opcional de la ventana a enfocar antes de enviar las teclas (ej. 'YouTube', 'Chrome', 'Edge').",
                 },
             },
             "required": ["accion", "texto_o_teclas"],
@@ -1553,14 +1559,90 @@ class AgnesBrain:
         except Exception as exc:
             return {"ok": False, "error": f"Error ejecutando git: {exc}"}
 
-    def _automatizar_teclado_gui(self, accion: str, texto_o_teclas: str) -> dict[str, Any]:
+    def _enfocar_ventana(self, window_title: str) -> dict[str, Any]:
+        """Busca una ventana visible por título parcial, la restaura si está minimizada y la trae al frente."""
+        target = window_title.strip().lower()
+        if not target:
+            return {"ok": False, "error": "Título de ventana vacío.", "node": self.node_name}
+        try:
+            user32 = ctypes.windll.user32
+            matched: list[tuple[int, str]] = []
+
+            @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value
+                if target in title.lower():
+                    matched.append((hwnd, title))
+                    return False
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+            if not matched:
+                extra = (
+                    f" (nodo remoto configurado: {self.ollama_remote_url})"
+                    if self.ollama_remote_url
+                    else ""
+                )
+                return {
+                    "ok": False,
+                    "error": f"No se encontró ninguna ventana con '{window_title}' en el equipo '{self.node_name}'{extra}.",
+                    "node": self.node_name,
+                }
+
+            hwnd, full_title = matched[0]
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.3)
+            return {"ok": True, "window_title": full_title, "node": self.node_name}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"Error al enfocar ventana '{window_title}' en '{self.node_name}': {exc}",
+                "node": self.node_name,
+            }
+
+    def _automatizar_teclado_gui(
+        self, accion: str, texto_o_teclas: str, window_title: str = ""
+    ) -> dict[str, Any]:
         gui_auto_confirm = os.getenv("GUI_AUTO_CONFIRM", "true").strip().lower() == "true"
         if not gui_auto_confirm and not self._request_confirmation(
             "Confirmar automatización GUI",
             f"¿Permitir a Agnes ejecutar '{accion}' con:\n{texto_o_teclas}?",
         ):
             return {"ok": False, "error": "Automatización cancelada por el usuario."}
+
+        if window_title and window_title.strip():
+            focus_res = self._enfocar_ventana(window_title)
+            if not focus_res.get("ok"):
+                return focus_res
+
         try:
+            key_norm = texto_o_teclas.strip().lower()
+            if accion == "press" and key_norm in (
+                "playpause",
+                "play_pause",
+                "media_play_pause",
+                "vk_media_play_pause",
+            ):
+                vk_media_play_pause = 0xB3
+                keyeventf_keyup = 0x0002
+                ctypes.windll.user32.keybd_event(vk_media_play_pause, 0, 0, 0)
+                ctypes.windll.user32.keybd_event(vk_media_play_pause, 0, keyeventf_keyup, 0)
+                return {
+                    "ok": True,
+                    "accion": "press",
+                    "tecla": "VK_MEDIA_PLAY_PAUSE",
+                    "node": self.node_name,
+                }
+
             import pyautogui
             import pyperclip
 
@@ -1574,7 +1656,7 @@ class AgnesBrain:
                 pyautogui.hotkey(*keys)
                 return {"ok": True, "accion": "hotkey", "teclas": keys}
             if accion == "press":
-                pyautogui.press(texto_o_teclas.strip().lower())
+                pyautogui.press(key_norm)
                 return {"ok": True, "accion": "press", "tecla": texto_o_teclas.strip()}
             return {"ok": False, "error": f"Acción GUI no soportada: {accion}"}
         except Exception as exc:
@@ -2198,6 +2280,7 @@ class AgnesBrain:
             return self._automatizar_teclado_gui(
                 accion=str(args.get("accion", "write")),
                 texto_o_teclas=str(args.get("texto_o_teclas", "")),
+                window_title=str(args.get("window_title", "")),
             )
         if name == "buscar_web":
             return self._buscar_web(consulta=str(args.get("consulta", "")))
