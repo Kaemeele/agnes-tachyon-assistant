@@ -1537,8 +1537,24 @@ class AgnesBrain:
 
     @staticmethod
     def _open_url_windows(url: str) -> bool:
-        """Abre una URL de forma garantizada en Windows (incluso bajo pythonw.exe)."""
+        """Abre una URL directamente en Chrome/Edge o navegador predeterminado en Windows."""
         if os.name == "nt":
+            candidates = [
+                shutil.which("chrome"),
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                os.path.join(os.getenv("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+                shutil.which("msedge"),
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ]
+            for exe in candidates:
+                if exe and os.path.isfile(exe):
+                    try:
+                        subprocess.Popen([exe, url])
+                        return True
+                    except Exception:
+                        continue
             try:
                 os.startfile(url)  # type: ignore[attr-defined]
                 return True
