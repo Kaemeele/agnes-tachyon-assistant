@@ -10,11 +10,12 @@ __pycache__/
 .venv/
 venv/
 
-# Audios temporales y caché de voz TTS
+# Audios temporales, logs y caché de voz TTS
 *.mp3
 agnes_ai/cache_voz/
-telegram_bridge.log
-agnes_app.log
+*.log
+*.pid
+*.lock
 
 # Compilación y artefactos pesados locales
 build/
@@ -23,10 +24,10 @@ dist/
 *.exe
 AgnesTachyon_Portable/
 
-# Datos de ejecución y proyectos generados
+# Datos de ejecución, bases de datos y proyectos generados
 workspace_proyectos/
-memoria_agnes.db
-memoria_rag.db
+*.db
+*.sqlite*
 
 # Demo web independiente (se sube en su propio repositorio)
 agnes-web-demo/
