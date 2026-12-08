@@ -20,7 +20,7 @@ import pygame
 import requests
 import speech_recognition as sr
 
-from .config_loader import ROOT_DIR, SOUNDS_DIR
+from .config_loader import SOUNDS_DIR
 
 
 DEFAULT_VOICE = os.getenv("AGNES_TTS_VOICE", "es-MX-MarinaNeural")
@@ -29,11 +29,9 @@ DEFAULT_PITCH = os.getenv("AGNES_TTS_PITCH", "+0Hz")
 DEFAULT_FISH_REF_ID = os.getenv("FISH_AUDIO_REFERENCE_ID", "6e5b608cc921421ca5b25e8a72d6f526")
 EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
 CACHE_VOZ_DIR = Path(__file__).resolve().parent / "cache_voz"
-GPT_SOVITS_URL = "http://127.0.0.1:9880/tts"
-GPT_SOVITS_REF_AUDIO = (ROOT_DIR / "assets" / "agnes_ref_es.wav").resolve().as_posix()
-GPT_SOVITS_PROMPT_TEXT = "Interesante, veamos como reacciona mi querido conejillo de indias."
-GPT_SOVITS_TIMEOUT = 120
-GPT_SOVITS_GAIN = 1.8
+F5_TTS_URL = "http://127.0.0.1:9881/tts"
+F5_TTS_TIMEOUT = 60
+F5_TTS_GAIN = 1.8
 
 ACTION_CUES: dict[str, str] = {
     "activo": "Â¡Sensores de combate activados! Analizando tus reflejos en tiempo real.",
@@ -212,7 +210,7 @@ class AgnesVoice:
             pass
 
     @staticmethod
-    def _amplify_wav_bytes(wav_bytes: bytes, gain: float = GPT_SOVITS_GAIN) -> bytes:
+    def _amplify_wav_bytes(wav_bytes: bytes, gain: float = F5_TTS_GAIN) -> bytes:
         """Amplifica la amplitud de un WAV por `gain` haciendo clip entre -1.0 y 1.0."""
         try:
             with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -246,28 +244,22 @@ class AgnesVoice:
         except Exception:
             return wav_bytes
 
-    def _synthesize_gpt_sovits(self, text: str, out_path: Path) -> bool:
-        """Sintetiza vía servidor local de GPT-SoVITS y amplifica el WAV resultante."""
+    def _synthesize_f5_tts(self, text: str, out_path: Path) -> bool:
+        """Sintetiza vía servidor local de F5-TTS y amplifica el WAV resultante."""
         try:
             resp = requests.post(
-                GPT_SOVITS_URL,
-                json={
-                    "text": text,
-                    "text_lang": "en",
-                    "ref_audio_path": GPT_SOVITS_REF_AUDIO,
-                    "prompt_text": GPT_SOVITS_PROMPT_TEXT,
-                    "prompt_lang": "en",
-                    "text_split_method": "cut5",
-                    "speed_factor": 1.0,
-                },
-                timeout=GPT_SOVITS_TIMEOUT,
+                F5_TTS_URL,
+                json={"text": text},
+                timeout=F5_TTS_TIMEOUT,
             )
             if resp.status_code >= 400 or not resp.content:
+                print(f"[TTS Error] F5-TTS HTTP {resp.status_code}: {resp.text[:200]}")
                 return False
-            amplified_wav = self._amplify_wav_bytes(resp.content, gain=GPT_SOVITS_GAIN)
+            amplified_wav = self._amplify_wav_bytes(resp.content, gain=F5_TTS_GAIN)
             out_path.write_bytes(amplified_wav)
             return True
-        except Exception:
+        except Exception as exc:
+            print(f"[TTS Error] F5-TTS falló ({exc}), usando fallback edge-tts.")
             return False
 
     def _synthesize_fish_audio(self, text: str, out_path: Path) -> bool:
@@ -332,15 +324,18 @@ class AgnesVoice:
             return audio_path
 
     def synthesize_to_mp3(self, text: str, out_path: Path | None = None) -> Path:
-        """Sintetiza el texto a un archivo de audio (GPT-SoVITS -> Fish Audio -> edge-tts + hook RVC)."""
+        """Sintetiza el texto en español a un archivo de audio (F5-TTS -> fallback edge-tts + hook RVC)."""
         spoken_text = clean_text_for_speech(text) or "Listo."
         wav_tmp = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.wav")
-        if self._synthesize_gpt_sovits(spoken_text, wav_tmp):
+        if self._synthesize_f5_tts(spoken_text, wav_tmp):
             tmp_file = wav_tmp
         else:
             tmp_file = out_path or (Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3")
-            if not self._synthesize_fish_audio(spoken_text, tmp_file):
+            try:
                 asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
+            except Exception as exc:
+                print(f"[TTS Error] edge-tts fallback falló: {exc}")
+                raise
         final_file = self._apply_rvc_if_enabled(tmp_file)
         if final_file != tmp_file and tmp_file.exists():
             try:
