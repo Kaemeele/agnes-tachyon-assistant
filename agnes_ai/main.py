@@ -8,7 +8,7 @@ import sys
 import threading
 
 from dotenv import load_dotenv
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
@@ -82,6 +82,7 @@ class AgnesAppController(QObject):
     """Conecta la ventana PyQt6, el cerebro Gemini y el sistema de audio."""
 
     confirmation_requested = pyqtSignal(str, str, object)
+    pet_visibility_requested = pyqtSignal(bool, object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -94,9 +95,15 @@ class AgnesAppController(QObject):
         self.confirmation_requested.connect(
             self.window.ask_confirmation, Qt.ConnectionType.QueuedConnection
         )
+        self.pet_visibility_requested.connect(
+            self.window.set_visibility_sync, Qt.ConnectionType.QueuedConnection
+        )
 
         try:
-            self.brain: AgnesBrain | None = AgnesBrain(confirm_callback=self._confirm_action)
+            self.brain: AgnesBrain | None = AgnesBrain(
+                confirm_callback=self._confirm_action,
+                hide_pet_callback=self._set_pet_hidden,
+            )
         except Exception as exc:
             self.brain = None
             self.window.chat_bar.set_response(str(exc))
@@ -104,7 +111,34 @@ class AgnesAppController(QObject):
         self.window.play_sound_requested.connect(self.voice.play_wav)
         self.window.chat_message_submitted.connect(self.handle_user_message)
         self.window.mic_requested.connect(self.handle_mic_request)
+        self.window.ptt_triggered.connect(self.handle_mic_request)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
+
+        # Temporizador Pomodoro / descanso (por defecto 90 minutos)
+        pomodoro_min = int(os.getenv("POMODORO_MINUTES", "90") or "0")
+        self.pomodoro_timer: QTimer | None = None
+        if pomodoro_min > 0:
+            self.pomodoro_timer = QTimer(self)
+            self.pomodoro_timer.timeout.connect(
+                lambda: self._trigger_pomodoro_reminder(pomodoro_min)
+            )
+            self.pomodoro_timer.start(pomodoro_min * 60 * 1000)
+
+    def _set_pet_hidden(self, hidden: bool) -> None:
+        ev = threading.Event()
+        self.pet_visibility_requested.emit(hidden, ev)
+        ev.wait(timeout=1.0)
+
+    def _trigger_pomodoro_reminder(self, minutes: int) -> None:
+        msg = (
+            f"¡Hey, mi conejillo de indias! Llevas {minutes} minutos continuos en el laboratorio... "
+            "¡Es hora de estirar las piernas y tomar agua!"
+        )
+        self.window.chat_bar.set_response(msg)
+        self.window.start_talking()
+        speech_worker = SpeechWorker(self.voice, msg, reaction_wav=None)
+        speech_worker.finished.connect(self.window.finish_talking)
+        self._run_in_thread(speech_worker)
 
     def _confirm_action(self, title: str, message: str) -> bool:
         holder: dict = {"event": threading.Event(), "approved": False}

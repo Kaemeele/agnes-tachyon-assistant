@@ -258,6 +258,7 @@ class AgnesPetWindow(QWidget):
     play_sound_requested = pyqtSignal(str)
     chat_message_submitted = pyqtSignal(str)
     mic_requested = pyqtSignal()
+    ptt_triggered = pyqtSignal()
 
     def __init__(self, config: AgnesConfig) -> None:
         super().__init__()
@@ -265,6 +266,10 @@ class AgnesPetWindow(QWidget):
         self.scale_factor = float(os.getenv("AGNES_SCALE", "1.0"))
         self.sprite_w = int(self.cfg.frame_width * self.scale_factor)
         self.sprite_h = int(self.cfg.frame_height * self.scale_factor)
+        # Margen transparente en los 4 lados para evitar recortes de manos o antialiasing
+        self.render_pad = max(16, int(24 * self.scale_factor))
+        self.win_w = self.sprite_w + 2 * self.render_pad
+        self.win_h = self.sprite_h + 2 * self.render_pad
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -273,7 +278,9 @@ class AgnesPetWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
-        self.setFixedSize(self.sprite_w, self.sprite_h)
+        self.setFixedSize(self.win_w, self.win_h)
+        self._ptt_listener = None
+        self._start_ptt_listener()
 
         ico_path = RELEASE_DIR / "ico.ico"
         if ico_path.exists():
@@ -358,14 +365,46 @@ class AgnesPetWindow(QWidget):
             return None
         return frames[min(self.frame_idx, len(frames) - 1)]
 
+    def _start_ptt_listener(self) -> None:
+        raw_hotkey = os.getenv("PTT_HOTKEY", "ctrl+shift+space").strip().lower()
+        if not raw_hotkey:
+            return
+        try:
+            from pynput import keyboard
+
+            parts = [p.strip() for p in raw_hotkey.split("+") if p.strip()]
+            formatted = "+".join(f"<{p}>" if len(p) > 1 else p for p in parts)
+            self._ptt_listener = keyboard.GlobalHotKeys(
+                {formatted: lambda: self.ptt_triggered.emit()}
+            )
+            self._ptt_listener.daemon = True
+            self._ptt_listener.start()
+        except Exception as exc:
+            print(f"[PTT hotkey warning] {exc}", flush=True)
+
+    def set_visibility_sync(self, hidden: bool, event_obj) -> None:
+        if hidden:
+            self.hide()
+        else:
+            self.show()
+        event_obj.set()
+
+    def closeEvent(self, event) -> None:
+        if self._ptt_listener is not None:
+            try:
+                self._ptt_listener.stop()
+            except Exception:
+                pass
+        super().closeEvent(event)
+
     def _screen_bounds(self) -> QRect:
         screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
         return screen.availableGeometry()
 
     def _place_on_floor(self) -> None:
         bounds = self._screen_bounds()
-        x = bounds.right() - self.sprite_w - 60
-        y = bounds.bottom() - self.sprite_h + 1
+        x = bounds.right() - self.win_w - 40
+        y = bounds.bottom() - self.sprite_h - self.render_pad + 1
         self.move(x, y)
 
     def set_state(self, new_state: PetState, anim_name: str | None = None, play_sfx: bool = True) -> None:
@@ -402,7 +441,7 @@ class AgnesPetWindow(QWidget):
 
     def _apply_physics_and_bounds(self) -> None:
         bounds = self._screen_bounds()
-        floor_y = bounds.bottom() - self.sprite_h + 1
+        floor_y = bounds.bottom() - self.sprite_h - self.render_pad + 1
         x, y = self.x(), self.y()
 
         if not self.dragging:
@@ -418,12 +457,12 @@ class AgnesPetWindow(QWidget):
         if self.state == PetState.WALKING and not self.dragging:
             step = 2 * self.walk_dir
             x += step
-            if x <= bounds.left():
-                x = bounds.left()
+            if x <= bounds.left() - self.render_pad:
+                x = bounds.left() - self.render_pad
                 self.walk_dir = 1
                 self.set_state(PetState.WALKING, "walkR", play_sfx=False)
-            elif x + self.sprite_w >= bounds.right():
-                x = bounds.right() - self.sprite_w
+            elif x + self.win_w >= bounds.right() + self.render_pad:
+                x = bounds.right() + self.render_pad - self.win_w
                 self.walk_dir = -1
                 self.set_state(PetState.WALKING, "walkL", play_sfx=False)
             elif self.walk_target_x is not None and (
@@ -433,8 +472,8 @@ class AgnesPetWindow(QWidget):
                 self.walk_target_x = None
                 self.set_state(PetState.IDLE, play_sfx=False)
 
-        x = max(bounds.left(), min(x, bounds.right() - self.sprite_w))
-        y = max(bounds.top(), min(y, floor_y))
+        x = max(bounds.left() - self.render_pad, min(x, bounds.right() + self.render_pad - self.win_w))
+        y = max(bounds.top() - self.render_pad, min(y, floor_y))
         self.move(x, y)
 
         if self.chat_bar.isVisible():
@@ -444,11 +483,11 @@ class AgnesPetWindow(QWidget):
         bounds = self._screen_bounds()
         bar_w = self.chat_bar.width()
         bar_h = self.chat_bar.height() or 210
-        x = self.x() + (self.sprite_w - bar_w) // 2
+        x = self.x() + (self.win_w - bar_w) // 2
         x = max(bounds.left() + 8, min(x, bounds.right() - bar_w - 8))
-        y = self.y() - bar_h - 8
+        y = self.y() - bar_h - 4
         if y < bounds.top() + 8:
-            y = min(bounds.bottom() - bar_h - 8, self.y() + self.sprite_h + 8)
+            y = min(bounds.bottom() - bar_h - 8, self.y() + self.win_h + 4)
         self.chat_bar.move(x, y)
 
     def toggle_chat_bar(self) -> None:
@@ -519,14 +558,16 @@ class AgnesPetWindow(QWidget):
         if pix is None:
             return
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.drawPixmap(0, 0, pix)
+        painter.drawPixmap(self.render_pad, self.render_pad, pix)
 
     def _is_opaque_at(self, local_pos: QPoint) -> bool:
         pix = self._current_pixmap()
-        if pix is None or not pix.rect().contains(local_pos):
+        sprite_pos = QPoint(local_pos.x() - self.render_pad, local_pos.y() - self.render_pad)
+        if pix is None or not pix.rect().contains(sprite_pos):
             return False
-        return pix.toImage().pixelColor(local_pos).alpha() >= 20
+        return pix.toImage().pixelColor(sprite_pos).alpha() >= 20
 
     def mousePressEvent(self, event) -> None:
         local_pos = event.position().toPoint()

@@ -1,6 +1,6 @@
 # Agnes Tachyon AI — Desktop Pet (Versión Privada)
 
-Asistente de escritorio con PyQt6, spritesheets nativos (`Release/`), lectura de documentos (`.pdf`, `.docx`, `.xlsx`, `.csv`, código), herramientas locales en Windows y voz en español (`edge-tts` / RVC opcional).
+Asistente de escritorio v2.0 con PyQt6, spritesheets nativos (`Release/`), visión de pantalla (`mss` + Gemini multimodal), RAG local SQLite FTS5, atajo global Push-to-Talk (`Ctrl+Shift+Space`), lectura universal (`.pdf`, `.docx`, `.xlsx`, `.csv`, código), revisor Git, automatización GUI segura y voz en español (`edge-tts` / RVC opcional).
 
 ## Sincronización rápida en otro PC (Laptop / Torre)
 
@@ -24,6 +24,8 @@ Asistente de escritorio con PyQt6, spritesheets nativos (`Release/`), lectura de
    ```env
    VOICE_MODE=rvc
    RVC_MODEL_PATH=C:\ruta\a\tu_modelo_agnes.pth
+   PTT_HOTKEY=ctrl+shift+space
+   POMODORO_MINUTES=90
    ```
 
 4. **Ejecutar:**

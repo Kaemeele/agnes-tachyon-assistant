@@ -23,6 +23,7 @@ AgnesTachyon_Portable/
 # Datos de ejecución y proyectos generados
 workspace_proyectos/
 memoria_agnes.db
+memoria_rag.db
 
 # Demo web independiente (se sube en su propio repositorio)
 agnes-web-demo/

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import csv
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -18,9 +21,11 @@ from typing import Any, Callable
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types as genai_types
 from openai import OpenAI
 
 from .config_loader import ROOT_DIR
+from .rag import LocalProjectRAG
 
 
 load_dotenv(ROOT_DIR / ".env")
@@ -87,7 +92,7 @@ Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", co
 
 CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
-- Tienes herramientas reales en Windows: abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal` para `.pdf`, `.docx`, `.xlsx`, `.csv`, código y texto), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos de desarrollo (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad cuando el usuario lo pida o adjunte un archivo.
+- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
 
 REGLA ESTRICTA DE SOLUCIONES TÉCNICAS:
 Ante cualquier duda de programación, arquitectura, herramientas o software:
@@ -100,6 +105,118 @@ ESTILO DE VOZ (ESPAÑOL LATINOAMERICANO NEUTRO):
 """
 
 FUNCTION_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "capturar_pantalla",
+        "description": (
+            "Captura la pantalla actual del usuario y la analiza con visión multimodal "
+            "para detectar errores de código, UI o explicar lo que está viendo."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "modo": {
+                    "type": "string",
+                    "description": "Modo de captura (por defecto 'completa').",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "leer_portapapeles",
+        "description": "Lee el texto que el usuario copió recientemente en el portapapeles de Windows.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "indexar_carpeta_rag",
+        "description": (
+            "Indexa una carpeta de código (.java, .kt, .py, .ts, .tsx, .sql, .md) y PDFs dentro de "
+            "WORKSPACE_ROOT en la base RAG local."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ruta_carpeta": {
+                    "type": "string",
+                    "description": "Ruta relativa dentro de WORKSPACE_ROOT (ej. '.' o 'mi_proyecto').",
+                },
+            },
+            "required": ["ruta_carpeta"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "buscar_en_proyectos",
+        "description": (
+            "Busca fragmentos relevantes en los proyectos previamente indexados en RAG, devolviendo "
+            "archivo, líneas y código."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Palabras clave, función, clase o tema a buscar.",
+                },
+            },
+            "required": ["consulta"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "obtener_ventana_activa",
+        "description": "Obtiene el título de la ventana o aplicación activa donde está trabajando el usuario.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "revisar_git_diff",
+        "description": "Ejecuta git status -s y git diff en un proyecto dentro de WORKSPACE_ROOT.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "carpeta_proyecto": {
+                    "type": "string",
+                    "description": "Ruta relativa dentro de WORKSPACE_ROOT (por defecto '.').",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "automatizar_teclado_gui",
+        "description": (
+            "Escribe texto o envía atajos de teclado (con confirmación obligatoria del usuario). "
+            "accion: 'write' o 'hotkey'."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "accion": {
+                    "type": "string",
+                    "enum": ["write", "hotkey", "press"],
+                    "description": "Tipo de acción: 'write' para escribir texto, 'hotkey' para atajo (ej. 'ctrl+s'), 'press' para tecla.",
+                },
+                "texto_o_teclas": {
+                    "type": "string",
+                    "description": "Texto a escribir o combinación de teclas separadas por '+' (ej. 'ctrl+s').",
+                },
+            },
+            "required": ["accion", "texto_o_teclas"],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "buscar_web",
         "description": (
@@ -425,9 +542,15 @@ def _duckduckgo_html_search(consulta: str, max_results: int = 5) -> list[dict[st
 class AgnesBrain:
     """Orquestador: OpenRouter (principal) -> Groq (opcional) -> Gemini (respaldo)."""
 
-    def __init__(self, confirm_callback: Callable[[str, str], bool] | None = None) -> None:
+    def __init__(
+        self,
+        confirm_callback: Callable[[str, str], bool] | None = None,
+        hide_pet_callback: Callable[[bool], None] | None = None,
+    ) -> None:
         self.memory = AgnesMemory()
+        self.rag = LocalProjectRAG()
         self.confirm_callback = confirm_callback
+        self.hide_pet_callback = hide_pet_callback
         self._attached_files: set[Path] = set()
 
         self.openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
@@ -653,6 +776,137 @@ class AgnesBrain:
             return False
         return bool(self.confirm_callback(title, message))
 
+    def _capturar_pantalla(self, modo: str = "completa") -> dict[str, Any]:
+        if not self.gemini_client:
+            return {
+                "ok": False,
+                "error": "Falta GEMINI_API_KEY en .env para el análisis multimodal de pantalla.",
+            }
+        try:
+            import mss
+            from PIL import Image
+
+            if self.hide_pet_callback:
+                self.hide_pet_callback(True)
+                time.sleep(0.15)
+
+            try:
+                with mss.mss() as sct:
+                    monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                    raw = sct.grab(monitor)
+                    img = Image.frombytes("RGB", raw.size, raw.rgb)
+            finally:
+                if self.hide_pet_callback:
+                    self.hide_pet_callback(False)
+
+            if img.width > 1280:
+                new_h = int(img.height * (1280 / img.width))
+                img = img.resize((1280, new_h), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=80)
+            jpeg_bytes = buf.getvalue()
+            _b64_preview = base64.b64encode(jpeg_bytes[:24]).decode("ascii")
+
+            last_err: Exception | None = None
+            for model_id in ("gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite"):
+                try:
+                    resp = self.gemini_client.models.generate_content(
+                        model=model_id,
+                        contents=[
+                            "Describe con precisión técnica qué aparece en esta pantalla (errores, código, interfaz o contexto útil para ayudar al usuario).",
+                            genai_types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                        ],
+                    )
+                    return {
+                        "ok": True,
+                        "modo": modo,
+                        "resolucion": f"{img.width}x{img.height}",
+                        "preview_b64": _b64_preview,
+                        "analisis": (resp.text or "").strip(),
+                    }
+                except Exception as exc:
+                    last_err = exc
+                    continue
+            return {"ok": False, "error": f"No se pudo analizar la captura: {last_err}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Error al capturar pantalla: {exc}"}
+
+    def _leer_portapapeles(self) -> dict[str, Any]:
+        try:
+            import pyperclip
+
+            text = pyperclip.paste() or ""
+            return {"ok": True, "caracteres": len(text), "contenido": text[:12000]}
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo leer el portapapeles: {exc}"}
+
+    def _indexar_carpeta_rag(self, ruta_carpeta: str) -> dict[str, Any]:
+        target = _resolve_in_workspace(ruta_carpeta or ".")
+        if target is None:
+            return {"ok": False, "error": "Carpeta fuera de WORKSPACE_ROOT o bloqueada."}
+        return self.rag.index_folder(target, WORKSPACE_ROOT)
+
+    def _buscar_en_proyectos(self, consulta: str) -> dict[str, Any]:
+        return self.rag.search(consulta)
+
+    def _obtener_ventana_activa(self) -> dict[str, Any]:
+        try:
+            import pygetwindow as gw
+
+            win = gw.getActiveWindow()
+            if win is None:
+                return {"ok": True, "titulo": "Escritorio / Sin ventana activa"}
+            return {"ok": True, "titulo": win.title}
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo detectar la ventana activa: {exc}"}
+
+    def _revisar_git_diff(self, carpeta_proyecto: str = ".") -> dict[str, Any]:
+        cwd = _resolve_in_workspace(carpeta_proyecto or ".")
+        if cwd is None or not cwd.exists():
+            return {"ok": False, "error": "Carpeta inválida o fuera de WORKSPACE_ROOT."}
+        try:
+            st = subprocess.run(
+                ["git", "status", "-s"], cwd=str(cwd), capture_output=True, text=True, timeout=15
+            )
+            df = subprocess.run(
+                ["git", "diff"], cwd=str(cwd), capture_output=True, text=True, timeout=15
+            )
+            return {
+                "ok": st.returncode == 0,
+                "status": st.stdout[:3000],
+                "diff": df.stdout[:8000],
+                "stderr": (st.stderr or df.stderr)[:1000],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Error ejecutando git: {exc}"}
+
+    def _automatizar_teclado_gui(self, accion: str, texto_o_teclas: str) -> dict[str, Any]:
+        if not self._request_confirmation(
+            "Confirmar automatización GUI",
+            f"¿Permitir a Agnes ejecutar '{accion}' con:\n{texto_o_teclas}?",
+        ):
+            return {"ok": False, "error": "Automatización cancelada por el usuario."}
+        try:
+            import pyautogui
+            import pyperclip
+
+            pyautogui.FAILSAFE = True
+            if accion == "write":
+                pyperclip.copy(texto_o_teclas)
+                pyautogui.hotkey("ctrl", "v")
+                return {"ok": True, "accion": "write", "caracteres": len(texto_o_teclas)}
+            if accion == "hotkey":
+                keys = [k.strip().lower() for k in texto_o_teclas.split("+") if k.strip()]
+                pyautogui.hotkey(*keys)
+                return {"ok": True, "accion": "hotkey", "teclas": keys}
+            if accion == "press":
+                pyautogui.press(texto_o_teclas.strip().lower())
+                return {"ok": True, "accion": "press", "tecla": texto_o_teclas.strip()}
+            return {"ok": False, "error": f"Acción GUI no soportada: {accion}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Error en automatización GUI: {exc}"}
+
     def _buscar_web(self, consulta: str) -> dict[str, Any]:
         if self.gemini_client:
             for model_id in (self.gemini_model, "gemini-3.1-flash-lite"):
@@ -811,6 +1065,23 @@ class AgnesBrain:
             return {"ok": False, "error": f"Error al ejecutar comando: {exc}"}
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "capturar_pantalla":
+            return self._capturar_pantalla(modo=str(args.get("modo", "completa")))
+        if name == "leer_portapapeles":
+            return self._leer_portapapeles()
+        if name == "indexar_carpeta_rag":
+            return self._indexar_carpeta_rag(ruta_carpeta=str(args.get("ruta_carpeta", ".")))
+        if name == "buscar_en_proyectos":
+            return self._buscar_en_proyectos(consulta=str(args.get("consulta", "")))
+        if name == "obtener_ventana_activa":
+            return self._obtener_ventana_activa()
+        if name == "revisar_git_diff":
+            return self._revisar_git_diff(carpeta_proyecto=str(args.get("carpeta_proyecto", ".")))
+        if name == "automatizar_teclado_gui":
+            return self._automatizar_teclado_gui(
+                accion=str(args.get("accion", "write")),
+                texto_o_teclas=str(args.get("texto_o_teclas", "")),
+            )
         if name == "buscar_web":
             return self._buscar_web(consulta=str(args.get("consulta", "")))
         if name == "abrir_navegador":
