@@ -60,6 +60,8 @@ class TelegramBridge:
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._app: Application | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._conflict_detected = False
         self._pending_confirms: dict[str, dict[str, Any]] = {}
         self._thread: threading.Thread | None = None
 
@@ -319,10 +321,19 @@ class TelegramBridge:
 
     async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         err = context.error
-        if isinstance(err, (NetworkError, TimedOut)):
+        if isinstance(err, Conflict):
+            if not self._conflict_detected:
+                self._conflict_detected = True
+                msg = (
+                    "[TelegramBridge] Conflicto getUpdates: otra instancia ya está usando este bot. "
+                    "Deteniendo puente de Telegram en este equipo; la interfaz, voz y herramientas locales siguen activas."
+                )
+                _tg_logger.info(msg)
+                print(msg, flush=True)
+                if self._stop_event is not None:
+                    self._stop_event.set()
+        elif isinstance(err, (NetworkError, TimedOut)):
             print(f"[TelegramBridge] Microcorte de red, reintentando: {err}", flush=True)
-        elif isinstance(err, Conflict):
-            print("[TelegramBridge] Conflicto getUpdates: otra instancia activa.", flush=True)
         else:
             print(f"[TelegramBridge] Error en handler: {err}", flush=True)
 
@@ -362,9 +373,9 @@ class TelegramBridge:
         except Exception as exc:
             _tg_logger.warning("No se pudo enviar aviso de reconexión: %s", exc)
 
+        self._stop_event = asyncio.Event()
         try:
-            while True:
-                await asyncio.sleep(3600)
+            await self._stop_event.wait()
         finally:
             try:
                 await app.updater.stop()
@@ -382,6 +393,16 @@ class TelegramBridge:
                 asyncio.set_event_loop(loop)
                 try:
                     loop.run_until_complete(self._run_async())
+                    break
+                except Conflict:
+                    if not self._conflict_detected:
+                        self._conflict_detected = True
+                        msg = (
+                            "[TelegramBridge] Conflicto al iniciar polling: otra instancia ya está usando este bot. "
+                            "Deteniendo puente de Telegram; la interfaz, voz y herramientas locales siguen activas."
+                        )
+                        _tg_logger.info(msg)
+                        print(msg, flush=True)
                     break
                 except (NetworkError, TimedOut, OSError) as exc:
                     print(f"[TelegramBridge] Reconectando en {backoff}s tras error de red: {exc}", flush=True)
@@ -405,11 +426,26 @@ def start_telegram_bridge(
     voice: AgnesVoice,
     mic_control_callback=None,
 ) -> TelegramBridge | None:
-    """Inicia el bot de Telegram en segundo plano si están configurados token e ID."""
+    """Inicia el bot de Telegram en segundo plano si está habilitado y configurado."""
     load_dotenv(ROOT_DIR / ".env", override=False)
+    enable_raw = os.getenv("ENABLE_TELEGRAM", "true").strip().lower()
+    if enable_raw in ("false", "0", "no", "off"):
+        msg = "[TelegramBridge] Deshabilitado por configuración (ENABLE_TELEGRAM=false)."
+        _tg_logger.info(msg)
+        print(msg, flush=True)
+        return None
+
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     raw_uid = os.getenv("TELEGRAM_ALLOWED_USER_ID", "").strip()
-    if not token or not raw_uid:
+    if not token:
+        msg = "[TelegramBridge] TELEGRAM_BOT_TOKEN vacío; puente de Telegram omitido."
+        _tg_logger.info(msg)
+        print(msg, flush=True)
+        return None
+    if not raw_uid:
+        msg = "[TelegramBridge] TELEGRAM_ALLOWED_USER_ID vacío; puente de Telegram omitido."
+        _tg_logger.info(msg)
+        print(msg, flush=True)
         return None
     try:
         allowed_uid = int(raw_uid)

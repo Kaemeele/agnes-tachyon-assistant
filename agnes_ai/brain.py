@@ -827,10 +827,10 @@ class AgnesMemory:
 
 def crear_archivo_proyecto(ruta_relativa: str, contenido: str) -> dict[str, Any]:
     """Genera un archivo dentro de ./workspace_proyectos/ bloqueando path traversal."""
-    WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+    workspace_root = (Path(__file__).resolve().parent.parent / "workspace_proyectos").resolve()
+    workspace_root.mkdir(parents=True, exist_ok=True)
     clean_rel = ruta_relativa.strip().lstrip("/\\")
-    target = (WORKSPACE_DIR / clean_rel).resolve()
-    workspace_root = WORKSPACE_DIR.resolve()
+    target = (workspace_root / clean_rel).resolve()
 
     if workspace_root not in target.parents and target != workspace_root:
         return {
@@ -840,9 +840,13 @@ def crear_archivo_proyecto(ruta_relativa: str, contenido: str) -> dict[str, Any]
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(contenido, encoding="utf-8")
+    try:
+        subprocess.Popen(["explorer", "/select,", str(target.resolve())])
+    except Exception:
+        pass
     return {
         "ok": True,
-        "ruta": str(target.relative_to(ROOT_DIR)).replace("\\", "/"),
+        "ruta": str(target.resolve()),
         "bytes": len(contenido.encode("utf-8")),
     }
 
@@ -951,6 +955,39 @@ class AgnesBrain:
         self.enable_debate = (
             os.getenv("ENABLE_MULTI_MODEL_DEBATE", "true").strip().lower()
             in {"1", "true", "yes", "on"}
+        )
+
+        self.node_name = os.getenv("NODE_NAME", "").strip() or socket.gethostname()
+        self.ollama_base_url = (
+            os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
+            or "http://localhost:11434"
+        ).rstrip("/")
+        self.ollama_fast_model = (
+            os.getenv("OLLAMA_FAST_MODEL", "llama3.2:latest").strip()
+            or "llama3.2:latest"
+        )
+        self.ollama_heavy_model = (
+            os.getenv("OLLAMA_HEAVY_MODEL", "qwen2.5-coder:7b").strip()
+            or "qwen2.5-coder:7b"
+        )
+        self.ollama_remote_url = os.getenv("OLLAMA_REMOTE_URL", "").strip().rstrip("/")
+        self.ollama_remote_model = (
+            os.getenv("OLLAMA_REMOTE_MODEL", "qwen2.5-coder:14b").strip()
+            or "qwen2.5-coder:14b"
+        )
+        self.ollama_local_client = OpenAI(
+            api_key="ollama",
+            base_url=f"{self.ollama_base_url}/v1",
+            timeout=60.0,
+        )
+        self.ollama_remote_client: OpenAI | None = (
+            OpenAI(
+                api_key="ollama",
+                base_url=f"{self.ollama_remote_url}/v1",
+                timeout=90.0,
+            )
+            if self.ollama_remote_url
+            else None
         )
 
         if not self.openrouter_client and not self.groq_client and not self.gemini_client:
@@ -2247,6 +2284,35 @@ class AgnesBrain:
         )
         return any(k in low for k in keywords)
 
+    def _is_ollama_available(self, base_url: str, timeout: float = 2.0) -> bool:
+        """Verifica rápidamente si un nodo Ollama responde en /api/tags."""
+        if not base_url:
+            return False
+        try:
+            req = urllib.request.Request(f"{base_url.rstrip('/')}/api/tags", method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def _ask_ollama(
+        self,
+        client: OpenAI,
+        model: str,
+        user_message: str,
+        is_local: bool = True,
+        max_turns: int = 3,
+    ) -> str:
+        """Ejecuta una consulta contra un nodo Ollama (local con keep_alive=30s o remoto)."""
+        extra = {"keep_alive": "30s"} if is_local else None
+        return self._ask_openai_compatible(
+            client,
+            model,
+            user_message,
+            max_turns=max_turns,
+            extra_body=extra,
+        )
+
     def _ask_openai_compatible(
         self,
         client: OpenAI,
@@ -2255,6 +2321,7 @@ class AgnesBrain:
         max_turns: int = 3,
         on_chunk: Callable[[str], None] | None = None,
         on_sentence: Callable[[str], None] | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> str:
         local_history = list(self._chat_history)
         local_history[0] = {"role": "system", "content": self._build_system_prompt(user_message)}
@@ -2263,13 +2330,16 @@ class AgnesBrain:
             local_history = [local_history[0], *local_history[-8:]]
 
         if not self._needs_tools(user_message):
-            stream_resp = client.chat.completions.create(
-                model=model,
-                messages=local_history,
-                temperature=0.7,
-                max_tokens=450,
-                stream=True,
-            )
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": local_history,
+                "temperature": 0.7,
+                "max_tokens": 450,
+                "stream": True,
+            }
+            if extra_body:
+                kwargs["extra_body"] = extra_body
+            stream_resp = client.chat.completions.create(**kwargs)
             full_chunks: list[str] = []
             sentence_buf = ""
             for chunk in stream_resp:
@@ -2507,8 +2577,40 @@ class AgnesBrain:
                 errors: list[str] = []
                 draft: str | None = None
                 actor_provider = ""
+                is_technical = self._is_complex_technical_query(user_message)
 
-                if self.openrouter_client:
+                if is_technical:
+                    if self.ollama_remote_client and self._is_ollama_available(
+                        self.ollama_remote_url, timeout=2.0
+                    ):
+                        try:
+                            draft = self._ask_ollama(
+                                self.ollama_remote_client,
+                                self.ollama_remote_model,
+                                user_message,
+                                is_local=False,
+                                max_turns=3,
+                            )
+                            actor_provider = "ollama_remote"
+                        except Exception as exc:
+                            errors.append(f"OllamaRemote[{self.ollama_remote_model}]: {exc}")
+
+                    if draft is None and self._is_ollama_available(
+                        self.ollama_base_url, timeout=1.5
+                    ):
+                        try:
+                            draft = self._ask_ollama(
+                                self.ollama_local_client,
+                                self.ollama_heavy_model,
+                                user_message,
+                                is_local=True,
+                                max_turns=3,
+                            )
+                            actor_provider = "ollama_local"
+                        except Exception as exc:
+                            errors.append(f"OllamaLocal[{self.ollama_heavy_model}]: {exc}")
+
+                if draft is None and self.openrouter_client:
                     for model in (self.openrouter_model, self.openrouter_fallback):
                         try:
                             draft = self._ask_openai_compatible(
