@@ -116,6 +116,7 @@ Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", co
 CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
 - Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir cualquier aplicación o consola instalada en el PC sin restricciones (`abrir_programa`), ejecutar scripts 3D en Blender (`ejecutar_script_blender`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
+- Cuando el usuario pida crear o programar un script, programa o proyecto, NUNCA pegues bloques largos de código fuente en el chat ni los leas por voz: usa directamente `crear_archivo_proyecto` para guardar el código funcional en `workspace_proyectos/<nombre_archivo>.py` (o el lenguaje correspondiente) y responde brevemente confirmando la ruta del archivo creado y cómo ejecutarlo.
 
 REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE) Y VERACIDAD:
 - TIENES PROHIBIDO afirmar "He abierto YouTube", "Ya lo reproduje" o "Ya lo ejecuté" si NO invocaste realmente la herramienta correspondiente (`reproducir_youtube`, `reproducir_algoritmo_youtube`, etc.) en ese turno.
@@ -2240,8 +2241,9 @@ class AgnesBrain:
         keywords = (
             "abre", "inicia", "ejecuta", "crea", "archivo", "pantalla",
             "mira", "blender", "carpeta", "busca", "telegram", "youtube",
-            "reproduce", "git", "código", "codigo", "programa", "ventana",
-            "portapapeles", "captura", "observador", "juego",
+            "reproduce", "git", "código", "codigo", "programa", "script",
+            "proyecto", "herramienta", "automatiza", "bot", "app",
+            "ventana", "portapapeles", "captura", "observador", "juego",
         )
         return any(k in low for k in keywords)
 
