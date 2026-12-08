@@ -53,6 +53,11 @@ class VoiceListener:
             if self._groq_api_key
             else None
         )
+        if self._client is None:
+            print(
+                "[VoiceListener] Aviso: falta GROQ_API_KEY en .env; la transcripción por micrófono está desactivada.",
+                flush=True,
+            )
 
         env_always_on = os.getenv("VOICE_ALWAYS_ON", "true").strip().lower() in {
             "1",
@@ -137,8 +142,7 @@ class VoiceListener:
 
     @staticmethod
     def _contains_wake_word(text: str) -> bool:
-        norm = text.lower().replace("á", "a")
-        return bool(re.search(r"\bagnes\b", norm))
+        return bool(re.search(r"\b(agnes|ágnes|agne)\b", text.lower()))
 
     def _handle_segment(self, pcm: np.ndarray) -> None:
         text = self._transcribe_pcm(pcm)

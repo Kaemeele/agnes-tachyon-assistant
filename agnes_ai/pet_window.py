@@ -686,10 +686,10 @@ class AgnesPetWindow(QWidget):
         painter.setPen(pen)
         painter.setBrush(color if self._mic_active else Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(
-            int(round(cap_x)) if False else cap_x,
-            cap_y,
-            cap_w,
-            cap_h,
+            int(round(cap_x)),
+            int(round(cap_y)),
+            int(round(cap_w)),
+            int(round(cap_h)),
             cap_w / 2.0,
             cap_w / 2.0,
         )

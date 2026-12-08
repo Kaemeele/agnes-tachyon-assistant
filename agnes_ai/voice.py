@@ -140,8 +140,10 @@ class AgnesVoice:
                 return False
 
     def set_sfx_muted(self, muted: bool) -> None:
-        """Silencia o reactiva los efectos .wav de interacciones físicas."""
+        """Silencia o reactiva los efectos .wav y la voz TTS."""
         self.sfx_muted = muted
+        if muted:
+            self.stop_speaking()
 
     def _init_mixer(self) -> None:
         try:
@@ -244,6 +246,8 @@ class AgnesVoice:
 
     def speak_blocking(self, text: str, reaction_wav: str | None = None) -> None:
         """Sintetiza únicamente en español (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""
+        if self.sfx_muted:
+            return
         if reaction_wav:
             self.play_wav(reaction_wav)
 
