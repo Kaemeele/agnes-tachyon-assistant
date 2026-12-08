@@ -218,7 +218,10 @@ class AgnesAppController(QObject):
         self._run_in_thread(mic_worker)
 
     def show(self) -> None:
+        self.window.ensure_visible_on_screen()
         self.window.show()
+        self.window.raise_()
+        self.window.activateWindow()
 
 
 def _save_openrouter_key_to_env(api_key: str) -> None:

@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -319,6 +320,7 @@ class AgnesPetWindow(QWidget):
         self._last_pat_ts = 0.0
 
         self._place_on_floor()
+        self._init_tray_icon()
 
         interval_ms = max(1, round(1000 / max(1, self.cfg.fps)))
         self.anim_timer = QTimer(self)
@@ -326,6 +328,10 @@ class AgnesPetWindow(QWidget):
         self.anim_timer.start(interval_ms)
 
         self.play_sound_requested.emit("intro.wav")
+        self.ensure_visible_on_screen()
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def _slice_spritesheet(self, spec: SpriteSpec) -> list[QPixmap]:
         path = SPRITES_DIR / spec.filename
@@ -396,6 +402,60 @@ class AgnesPetWindow(QWidget):
             except Exception:
                 pass
         super().closeEvent(event)
+
+    def _init_tray_icon(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_icon = None
+            return
+        ico_path = RELEASE_DIR / "ico.ico"
+        icon = QIcon(str(ico_path)) if ico_path.exists() else self.windowIcon()
+        self.tray_icon = QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip("Agnes Tachyon AI")
+
+        tray_menu = QMenu(self)
+        center_act = QAction("Traer Agnes al frente / Centrar", self)
+        center_act.triggered.connect(self.bring_to_front_and_center)
+        chat_act = QAction("Abrir / Cerrar Chat", self)
+        chat_act.triggered.connect(self.toggle_chat_bar)
+        quit_act = QAction("Salir de Agnes AI", self)
+        quit_act.triggered.connect(QGuiApplication.quit)
+        tray_menu.addAction(center_act)
+        tray_menu.addAction(chat_act)
+        tray_menu.addSeparator()
+        tray_menu.addAction(quit_act)
+
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.show()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.bring_to_front_and_center()
+
+    def ensure_visible_on_screen(self) -> None:
+        """Verifica que la ventana esté dentro de la pantalla principal; si no, la centra."""
+        primary = QGuiApplication.primaryScreen()
+        bounds = primary.availableGeometry() if primary else self._screen_bounds()
+        pos = self.pos()
+        center_pt = QPoint(pos.x() + self.win_w // 2, pos.y() + self.win_h // 2)
+        if not bounds.contains(center_pt) or (pos.x() == 0 and pos.y() == 0):
+            cx = bounds.center().x() - self.win_w // 2
+            cy = bounds.bottom() - self.sprite_h - self.render_pad + 1
+            self.move(cx, cy)
+
+    def bring_to_front_and_center(self) -> None:
+        """Centra a Agnes en un punto visible del escritorio y la trae al frente."""
+        primary = QGuiApplication.primaryScreen()
+        bounds = primary.availableGeometry() if primary else self._screen_bounds()
+        cx = bounds.center().x() - self.win_w // 2
+        cy = bounds.bottom() - self.sprite_h - self.render_pad + 1
+        self.move(cx, cy)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def _screen_bounds(self) -> QRect:
         screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
@@ -637,10 +697,13 @@ class AgnesPetWindow(QWidget):
         # El clic derecho abre la barra flotante; Shift+Clic derecho muestra menú rápido de salida.
         if QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
             menu = QMenu(self)
+            center_act = QAction("Traer Agnes al frente / Centrar", self)
+            center_act.triggered.connect(self.bring_to_front_and_center)
             chat_act = QAction("Abrir / Cerrar Chat", self)
             chat_act.triggered.connect(self.toggle_chat_bar)
             quit_act = QAction("Salir de Agnes AI", self)
             quit_act.triggered.connect(QGuiApplication.quit)
+            menu.addAction(center_act)
             menu.addAction(chat_act)
             menu.addAction(quit_act)
             menu.exec(QCursor.pos())
