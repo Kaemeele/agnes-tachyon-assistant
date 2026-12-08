@@ -352,6 +352,10 @@ class AgnesPetWindow(QWidget):
         self._mood_awful_pix = _load_trimmed_mood_pixmap(ASSETS_DIR / "Awful.png", 58)
         self._mood_rect = QRect()
         self._closing_mood = False
+        self._is_dancing = False
+        self._dance_anims = [a for a in ("emote3", "emote4", "emote1", "click") if a in self.cfg.sprites]
+        self._dance_idx = 0
+        self._dance_until = 0.0
 
         self._start_ptt_listener()
 
@@ -362,6 +366,7 @@ class AgnesPetWindow(QWidget):
         self.chat_bar = ChatBarWindow()
         self.chat_bar.message_submitted.connect(self.chat_message_submitted.emit)
         self.chat_bar.mic_requested.connect(self.mic_requested.emit)
+        self.chat_bar.sfx_toggled.connect(self._on_sfx_muted)
 
         self._frames: dict[str, list[QPixmap]] = {}
         # Carga perezosa: solo intro e idle al inicio para ahorrar RAM y arranque instantáneo
@@ -598,6 +603,20 @@ class AgnesPetWindow(QWidget):
                 if anim_name in {"walkL", "walkR"} and not self.cfg.allow_footstep_sounds:
                     return
                 self.play_sound_requested.emit(spec.sound_name)
+                if spec.sound_name in {"mambo.wav", "emote3.wav", "emote4.wav"} and self._dance_anims:
+                    self._is_dancing = True
+                    self._dance_idx = 0
+                    self._dance_until = time.monotonic() + 8.0
+
+    def _on_sfx_muted(self, muted: bool) -> None:
+        if muted and self._is_dancing:
+            self._is_dancing = False
+            self.set_state(PetState.IDLE, play_sfx=False)
+
+    def enterEvent(self, event) -> None:
+        if self.state == PetState.IDLE and not self._is_dancing and "hover" in self.cfg.sprites:
+            self.set_state(PetState.EMOTE, anim_name="hover", play_sfx=True)
+        super().enterEvent(event)
 
     def start_talking(self) -> None:
         self.last_interaction_ts = time.monotonic()
@@ -691,33 +710,47 @@ class AgnesPetWindow(QWidget):
             holder["event"].set()
 
     def _on_tick(self) -> None:
+        now = time.monotonic()
+        if self._is_dancing and now >= self._dance_until:
+            self._is_dancing = False
+            self.set_state(PetState.IDLE, play_sfx=False)
+
         frames = self._get_frames(self.active_anim)
         spec = self.cfg.sprites.get(self.active_anim)
         if frames and spec:
             self.frame_idx += 1
             if self.frame_idx >= len(frames):
-                if spec.loop:
+                if self._is_dancing and self._dance_anims:
+                    self._dance_idx = (self._dance_idx + 1) % len(self._dance_anims)
+                    self.active_anim = self._dance_anims[self._dance_idx]
+                    self.frame_idx = 0
+                elif spec.loop:
                     self.frame_idx = 0
                 else:
                     self.set_state(PetState.IDLE, play_sfx=False)
 
         self._apply_physics_and_bounds()
 
-        now = time.monotonic()
-        if self.state == PetState.IDLE:
+        if self.state == PetState.IDLE and not self._is_dancing:
             if now - self.last_interaction_ts >= self.cfg.sleep_time_sec:
                 self.set_state(PetState.SLEEPING)
             elif self.cfg.allow_random_actions and now >= self.next_random_action_ts:
-                self.next_random_action_ts = now + random.randint(
-                    self.cfg.min_action_interval_sec, self.cfg.max_action_interval_sec
-                )
-                if random.random() < 0.65:
+                self.next_random_action_ts = now + random.randint(12, 20)
+                if random.random() < 0.45:
                     self.walk_dir = random.choice([-1, 1])
                     dist = random.randint(60, max(60, self.cfg.random_move_distance))
                     self.walk_target_x = self.x() + dist * self.walk_dir
                     self.set_state(PetState.WALKING)
                 else:
-                    self.set_state(PetState.EMOTE)
+                    idle_poses = [
+                        a
+                        for a in ("idle2", "wIdle", "emote1", "emote2", "emote3", "emote4")
+                        if a in self.cfg.sprites
+                    ]
+                    if idle_poses:
+                        self.set_state(PetState.EMOTE, anim_name=random.choice(idle_poses), play_sfx=True)
+                    else:
+                        self.set_state(PetState.EMOTE)
 
         self.update()
 
@@ -800,7 +833,8 @@ class AgnesPetWindow(QWidget):
         if self._closing_mood:
             return
         self._closing_mood = True
-        for anim_candidate in ("sleep", "emote3", "emote2"):
+        self._is_dancing = False
+        for anim_candidate in ("outro", "sleep", "emote3", "emote2"):
             if anim_candidate in self.cfg.sprites:
                 self.set_state(PetState.EMOTE, anim_name=anim_candidate, play_sfx=False)
                 break
@@ -824,7 +858,8 @@ class AgnesPetWindow(QWidget):
         self.last_interaction_ts = time.monotonic()
         if event.button() == Qt.MouseButton.LeftButton:
             self.dragging = True
-            self.drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._press_global_pos = event.globalPosition().toPoint()
+            self.drag_offset = self._press_global_pos - self.frameGeometry().topLeft()
             self.set_state(PetState.GRABBED)
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
@@ -877,7 +912,15 @@ class AgnesPetWindow(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self.dragging:
             self.dragging = False
             self.vy = 0.0
-            self.set_state(PetState.IDLE, play_sfx=False)
+            if (
+                self._press_global_pos is not None
+                and (event.globalPosition().toPoint() - self._press_global_pos).manhattanLength() < 6
+                and "click" in self.cfg.sprites
+            ):
+                self.set_state(PetState.EMOTE, anim_name="click", play_sfx=True)
+            else:
+                self.set_state(PetState.IDLE, play_sfx=False)
+            self._press_global_pos = None
             event.accept()
 
     def contextMenuEvent(self, event) -> None:

@@ -93,6 +93,7 @@ class AgnesVoice:
         self.voice_mode = os.getenv("VOICE_MODE", "tts").strip().lower()
         self.rvc_model_path = os.getenv("RVC_MODEL_PATH", "").strip()
         self.sfx_muted = False
+        self._dance_channel = None
         self._mixer_ready = False
         self._init_mixer()
         self._sfx_cache: dict[str, pygame.mixer.Sound] = {}
@@ -144,6 +145,28 @@ class AgnesVoice:
         self.sfx_muted = muted
         if muted:
             self.stop_speaking()
+            if self._dance_channel is not None:
+                try:
+                    self._dance_channel.stop()
+                except Exception:
+                    pass
+                self._dance_channel = None
+
+    def is_dance_audio_playing(self) -> bool:
+        if self.sfx_muted:
+            return False
+        if self._dance_channel is not None:
+            try:
+                if self._dance_channel.get_busy():
+                    return True
+            except Exception:
+                pass
+        try:
+            if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                return True
+        except Exception:
+            pass
+        return False
 
     def _init_mixer(self) -> None:
         try:
@@ -165,7 +188,9 @@ class AgnesVoice:
             if sound is None:
                 sound = pygame.mixer.Sound(str(path))
                 self._sfx_cache[filename] = sound
-            sound.play()
+            channel = sound.play()
+            if filename in {"mambo.wav", "emote3.wav", "emote4.wav"}:
+                self._dance_channel = channel
         except Exception:
             pass
 
