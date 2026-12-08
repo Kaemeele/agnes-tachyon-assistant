@@ -101,7 +101,8 @@ CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
 - Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
 - Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
 
-REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE):
+REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE) Y VERACIDAD:
+- TIENES PROHIBIDO afirmar "He abierto YouTube", "Ya lo reproduje" o "Ya lo ejecuté" si NO invocaste realmente la herramienta correspondiente (`reproducir_youtube`, `reproducir_algoritmo_youtube`, etc.) en ese turno.
 - Si el usuario pide un tema, canción o video concreto, usa `reproducir_youtube`.
 - Si el usuario dice "pon algo de mi YouTube", "pon mi algoritmo", "pon música", "reproduce algo que me guste" o "pon algo de fondo" sin especificar un título concreto, NO busques palabras genéricas como "música": usa `reproducir_algoritmo_youtube` (pasando `categoria` si mencionó un estilo como música, anime, tech o gaming) para abrir directamente un video de su propio feed o Mix personalizado de YouTube y cuéntale qué video/mix elegiste.
 - Si el usuario pide un género o estilo musical concreto, guárdalo en `lecciones_aprendidas` (categoría `preferencias`) o con `guardar_conocimiento` para recordar sus gustos.
@@ -1452,12 +1453,27 @@ class AgnesBrain:
             pass
         return search_url, None
 
+    @staticmethod
+    def _open_url_windows(url: str) -> bool:
+        """Abre una URL de forma garantizada en Windows (incluso bajo pythonw.exe)."""
+        if os.name == "nt":
+            try:
+                os.startfile(url)  # type: ignore[attr-defined]
+                return True
+            except Exception:
+                try:
+                    subprocess.Popen(["cmd", "/c", "start", "", url])
+                    return True
+                except Exception:
+                    pass
+        return webbrowser.open(url)
+
     def _reproducir_youtube(self, consulta: str) -> dict[str, Any]:
         raw = consulta.strip()
         if not raw:
             return {"ok": False, "error": "Consulta vacía para YouTube."}
         target_url, video_id = self._resolve_youtube_watch_url(raw)
-        opened = webbrowser.open(target_url)
+        opened = self._open_url_windows(target_url)
         return {
             "ok": opened,
             "consulta": raw,
@@ -1592,7 +1608,7 @@ class AgnesBrain:
 
     def _reproducir_algoritmo_youtube(self, categoria: str = "") -> dict[str, Any]:
         res = self._resolve_algorithm_youtube_url(categoria)
-        opened = webbrowser.open(res["url"])
+        opened = self._open_url_windows(res["url"])
         res["ok"] = bool(opened)
         return res
 
@@ -1604,7 +1620,7 @@ class AgnesBrain:
             target_url = raw
         else:
             target_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(raw)
-        opened = webbrowser.open(target_url)
+        opened = self._open_url_windows(target_url)
         return {"ok": opened, "url": target_url}
 
     def _abrir_programa(self, nombre_app: str) -> dict[str, Any]:
@@ -1735,6 +1751,14 @@ class AgnesBrain:
         executed = getattr(self._tls, "executed_tools", None)
         if isinstance(executed, list):
             executed.append(name)
+        res = self._dispatch_tool(name, args)
+        if name in ("reproducir_youtube", "reproducir_algoritmo_youtube") and res.get("url"):
+            urls = getattr(self._tls, "executed_urls", None)
+            if isinstance(urls, dict):
+                urls[name] = res["url"]
+        return res
+
+    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "capturar_pantalla":
             return self._capturar_pantalla(modo=str(args.get("modo", "completa")))
         if name == "leer_portapapeles":
@@ -1931,6 +1955,39 @@ class AgnesBrain:
         assert last_err is not None
         raise last_err
 
+    @staticmethod
+    def _wants_media_playback(text: str) -> bool:
+        low = text.lower()
+        verbs = ("reproduce", "reproducir", "pon ", "ponme", "abre youtube", "poner música", "poner musica")
+        return any(v in low for v in verbs) and any(
+            m in low for m in ("música", "musica", "youtube", "video", "canción", "cancion", "algo", "algoritmo", "fondo")
+        )
+
+    @staticmethod
+    def _extract_media_query(text: str) -> str:
+        q = re.sub(
+            r"\b(agnes|por favor|porfa|reproduce|reproducir|ponme|pon|abre|en youtube|youtube)\b",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"\s+", " ", q).strip(" .,:;¡!¿?")
+
+    def _fallback_media_if_missed(self, user_message: str) -> None:
+        """Si el usuario pidió reproducir música/video y el LLM omitió tool_calls, lo ejecuta aquí."""
+        executed = getattr(self._tls, "executed_tools", [])
+        if any(t in executed for t in ("reproducir_youtube", "reproducir_algoritmo_youtube")):
+            return
+        if not self._wants_media_playback(user_message):
+            return
+        low = user_message.lower()
+        generic_cues = ("mi youtube", "mi algoritmo", "algo que me guste", "algo de fondo")
+        cleaned = self._extract_media_query(user_message)
+        if any(g in low for g in generic_cues) or cleaned.lower() in {"", "música", "musica", "un video", "video"}:
+            self._execute_tool("reproducir_algoritmo_youtube", {})
+        else:
+            self._execute_tool("reproducir_youtube", {"consulta": cleaned})
+
     def ask(
         self,
         user_message: str,
@@ -1941,6 +1998,7 @@ class AgnesBrain:
         with self._ask_lock:
             self._tls.confirm_callback = confirm_callback
             self._tls.executed_tools = []
+            self._tls.executed_urls = {}
             try:
                 errors: list[str] = []
                 draft: str | None = None
@@ -1976,6 +2034,8 @@ class AgnesBrain:
                 if draft is None:
                     raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
 
+                self._fallback_media_if_missed(user_message)
+
                 final_reply = draft
                 is_technical = self._is_complex_technical_query(user_message)
                 if self.enable_debate and not es_voz and (is_technical or len(draft.strip()) < 12):
@@ -1991,9 +2051,15 @@ class AgnesBrain:
                 executed = list(dict.fromkeys(getattr(self._tls, "executed_tools", [])))
                 if executed:
                     host = socket.gethostname()
-                    final_reply = f"{final_reply}\n\n⚙️ _Ejecutado en {host}: {', '.join(executed)}_"
+                    urls = getattr(self._tls, "executed_urls", {})
+                    labels = [
+                        f"{t} ({urls[t]})" if t in urls else t
+                        for t in executed
+                    ]
+                    final_reply = f"{final_reply}\n\n⚙️ _Ejecutado en {host}: {', '.join(labels)}_"
 
                 return final_reply
             finally:
                 self._tls.confirm_callback = None
                 self._tls.executed_tools = []
+                self._tls.executed_urls = {}
