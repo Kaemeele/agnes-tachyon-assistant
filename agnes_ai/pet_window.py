@@ -47,24 +47,53 @@ def _load_trimmed_mood_pixmap(path: Path, target_w: int) -> QPixmap | None:
     pix = QPixmap(str(path))
     if pix.isNull():
         return None
+    from collections import deque
+
     img = pix.toImage()
     w, h = img.width(), img.height()
+    visited = bytearray(w * h)
+    queue: deque[tuple[int, int]] = deque()
+
+    def _is_ext_white(px: int, py: int) -> bool:
+        c = img.pixelColor(px, py)
+        return c.alpha() == 0 or (c.red() > 240 and c.green() > 240 and c.blue() > 240)
+
+    for x in range(w):
+        for y in (0, h - 1):
+            idx = y * w + x
+            if not visited[idx] and _is_ext_white(x, y):
+                visited[idx] = 1
+                queue.append((x, y))
+    for y in range(1, h - 1):
+        for x in (0, w - 1):
+            idx = y * w + x
+            if not visited[idx] and _is_ext_white(x, y):
+                visited[idx] = 1
+                queue.append((x, y))
+
+    while queue:
+        cx, cy = queue.popleft()
+        img.setPixelColor(cx, cy, QColor(0, 0, 0, 0))
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 0 <= nx < w and 0 <= ny < h:
+                nidx = ny * w + nx
+                if not visited[nidx] and _is_ext_white(nx, ny):
+                    visited[nidx] = 1
+                    queue.append((nx, ny))
+
     min_x, min_y = w, h
     max_x, max_y = -1, -1
     for y in range(h):
         for x in range(w):
-            c = img.pixelColor(x, y)
-            if c.alpha() == 0 or (c.red() > 245 and c.green() > 245 and c.blue() > 245):
-                img.setPixelColor(x, y, QColor(0, 0, 0, 0))
-                continue
-            if x < min_x:
-                min_x = x
-            if x > max_x:
-                max_x = x
-            if y < min_y:
-                min_y = y
-            if y > max_y:
-                max_y = y
+            if img.pixelColor(x, y).alpha() > 0:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
     if max_x >= min_x and max_y >= min_y:
         img = img.copy(QRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
     return QPixmap.fromImage(img).scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
