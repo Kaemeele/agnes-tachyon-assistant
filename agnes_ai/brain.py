@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import ctypes
 import csv
 from datetime import datetime
 import io
@@ -14,6 +15,7 @@ import random
 import re
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -1001,7 +1003,7 @@ class AgnesBrain:
     def capture_screen_bytes(self) -> tuple[bytes, int, int]:
         """Captura la pantalla con respaldo triple (mss -> ImageGrab -> PowerShell CopyFromScreen)."""
         import tempfile
-        from PIL import Image, ImageGrab
+        from PIL import Image, ImageGrab, ImageStat
 
         if self.hide_pet_callback:
             self.hide_pet_callback(True)
@@ -1063,6 +1065,18 @@ class AgnesBrain:
         if img is None:
             raise RuntimeError(
                 "La pantalla del PC está bloqueada (Win + L) o hay un cuadro de seguridad UAC activo en este momento."
+            )
+
+        mean_brightness = ImageStat.Stat(img.convert("L")).mean[0]
+        fg_hwnd = 0
+        try:
+            fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        except Exception:
+            fg_hwnd = -1
+
+        if mean_brightness < 3.0 or (fg_hwnd == 0 and mean_brightness < 12.0):
+            raise RuntimeError(
+                "La pantalla del PC está apagada, con la tapa cerrada o bloqueada en este momento."
             )
 
         if img.width > 1280:
@@ -1718,6 +1732,9 @@ class AgnesBrain:
             return {"ok": False, "error": f"Error al ejecutar comando: {exc}"}
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        executed = getattr(self._tls, "executed_tools", None)
+        if isinstance(executed, list):
+            executed.append(name)
         if name == "capturar_pantalla":
             return self._capturar_pantalla(modo=str(args.get("modo", "completa")))
         if name == "leer_portapapeles":
@@ -1923,6 +1940,7 @@ class AgnesBrain:
         """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
         with self._ask_lock:
             self._tls.confirm_callback = confirm_callback
+            self._tls.executed_tools = []
             try:
                 errors: list[str] = []
                 draft: str | None = None
@@ -1970,6 +1988,12 @@ class AgnesBrain:
                         daemon=True,
                     ).start()
 
+                executed = list(dict.fromkeys(getattr(self._tls, "executed_tools", [])))
+                if executed:
+                    host = socket.gethostname()
+                    final_reply = f"{final_reply}\n\n⚙️ _Ejecutado en {host}: {', '.join(executed)}_"
+
                 return final_reply
             finally:
                 self._tls.confirm_callback = None
+                self._tls.executed_tools = []
