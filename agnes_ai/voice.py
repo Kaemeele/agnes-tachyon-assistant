@@ -243,6 +243,15 @@ class AgnesVoice:
                 except OSError:
                     pass
 
+    def is_speaking(self) -> bool:
+        """Indica si pygame está reproduciendo voz de Agnes en este momento."""
+        if not self._mixer_ready:
+            return False
+        try:
+            return bool(pygame.mixer.music.get_busy())
+        except Exception:
+            return False
+
     def stop_speaking(self) -> None:
         """Detiene la reproducción actual de voz."""
         if self._mixer_ready:

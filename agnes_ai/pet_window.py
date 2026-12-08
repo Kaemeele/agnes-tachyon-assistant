@@ -8,7 +8,18 @@ import time
 from enum import Enum
 
 from PyQt6.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QCursor, QGuiApplication, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -36,6 +47,107 @@ class PetState(str, Enum):
     SLEEPING = "sleeping"
     TALKING = "talking"
     EMOTE = "emote"
+
+
+class MangaMicBubble(QWidget):
+    """Globo de diálogo estilo manga/cómic con botón interactivo de micrófono abierto."""
+
+    clicked = pyqtSignal()
+    hovered = pyqtSignal(bool)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._listening = True
+        self._tail_height = 14
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 12, 18, 12 + self._tail_height)
+        layout.setSpacing(10)
+
+        self.icon_label = QLabel("🎙️")
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_label.setFixedSize(36, 36)
+        layout.addWidget(self.icon_label)
+
+        self.text_label = QLabel()
+        self.text_label.setFont(QFont("Comic Sans MS", 10, QFont.Weight.Bold))
+        layout.addWidget(self.text_label)
+
+        self.set_listening(True)
+
+    def set_listening(self, listening: bool) -> None:
+        self._listening = bool(listening)
+        if self._listening:
+            self.icon_label.setText("🎙️")
+            self.icon_label.setStyleSheet(
+                "QLabel { background: #DCFCE7; border: 2px solid #16A34A; "
+                "border-radius: 18px; font-size: 18px; }"
+            )
+            self.text_label.setText("〰️ Escuchando... (Clic para silenciar)")
+            self.text_label.setStyleSheet("QLabel { color: #C2410C; background: transparent; }")
+        else:
+            self.icon_label.setText("🔇")
+            self.icon_label.setStyleSheet(
+                "QLabel { background: #FEE2E2; border: 2px solid #DC2626; "
+                "border-radius: 18px; font-size: 18px; }"
+            )
+            self.text_label.setText("Micrófono silenciado (Clic para activar)")
+            self.text_label.setStyleSheet("QLabel { color: #991B1B; background: transparent; }")
+        self.adjustSize()
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self.hovered.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.hovered.emit(False)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = self.width()
+        h = self.height() - self._tail_height
+        rect = QRect(3, 3, max(10, w - 6), max(10, h - 4))
+        tail_x = w // 2
+
+        path = QPainterPath()
+        path.addRoundedRect(float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height()), 16.0, 16.0)
+
+        tail = QPainterPath()
+        tail.moveTo(float(tail_x - 10), float(rect.bottom() - 1))
+        tail.lineTo(float(tail_x), float(self.height() - 3))
+        tail.lineTo(float(tail_x + 12), float(rect.bottom() - 1))
+        tail.closeSubpath()
+        path = path.united(tail)
+
+        # Sombra sutil estilo cómic
+        painter.save()
+        painter.translate(2, 2)
+        painter.fillPath(path, QColor(0, 0, 0, 55))
+        painter.restore()
+
+        fill_color = QColor("#FFFDF5") if self._listening else QColor("#F8FAFC")
+        border_color = QColor("#111111")
+        painter.setBrush(fill_color)
+        painter.setPen(QPen(border_color, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(path)
 
 
 class ChatBarWindow(QWidget):
@@ -262,6 +374,7 @@ class AgnesPetWindow(QWidget):
     ptt_triggered = pyqtSignal()
     game_analyze_requested = pyqtSignal()
     action_observer_toggle_requested = pyqtSignal()
+    mic_toggle_requested = pyqtSignal()
 
     def __init__(self, config: AgnesConfig) -> None:
         super().__init__()
@@ -283,8 +396,18 @@ class AgnesPetWindow(QWidget):
         self.setMouseTracking(True)
         self.setFixedSize(self.win_w, self.win_h)
         self._observer_active = False
+        self._mic_active = False
         self._tray_observer_act: QAction | None = None
+        self._tray_mic_act: QAction | None = None
         self._ptt_listener = None
+
+        self.mic_bubble = MangaMicBubble()
+        self.mic_bubble.clicked.connect(self.mic_toggle_requested.emit)
+        self.mic_bubble.hovered.connect(self._on_mic_bubble_hovered)
+        self._mic_hide_timer = QTimer(self)
+        self._mic_hide_timer.setSingleShot(True)
+        self._mic_hide_timer.timeout.connect(self._hide_mic_bubble_if_outside)
+
         self._start_ptt_listener()
 
         ico_path = RELEASE_DIR / "ico.ico"
@@ -381,6 +504,7 @@ class AgnesPetWindow(QWidget):
             from pynput import keyboard
 
             hotkeys: dict[str, object] = {
+                "<f8>": lambda: self.mic_toggle_requested.emit(),
                 "<f9>": lambda: self.game_analyze_requested.emit(),
                 "<f10>": lambda: self.action_observer_toggle_requested.emit(),
             }
@@ -408,6 +532,7 @@ class AgnesPetWindow(QWidget):
                 self._ptt_listener.stop()
             except Exception:
                 pass
+        self.mic_bubble.close()
         super().closeEvent(event)
 
     def _init_tray_icon(self) -> None:
@@ -426,11 +551,14 @@ class AgnesPetWindow(QWidget):
         game_act.triggered.connect(self.game_analyze_requested.emit)
         self._tray_observer_act = QAction(self._observer_menu_text(), self)
         self._tray_observer_act.triggered.connect(self.action_observer_toggle_requested.emit)
+        self._tray_mic_act = QAction(self._mic_menu_text(), self)
+        self._tray_mic_act.triggered.connect(self.mic_toggle_requested.emit)
         chat_act = QAction("Abrir / Cerrar Chat", self)
         chat_act.triggered.connect(self.toggle_chat_bar)
         quit_act = QAction("Salir de Agnes AI", self)
         quit_act.triggered.connect(QGuiApplication.quit)
         tray_menu.addAction(center_act)
+        tray_menu.addAction(self._tray_mic_act)
         tray_menu.addAction(game_act)
         tray_menu.addAction(self._tray_observer_act)
         tray_menu.addAction(chat_act)
@@ -445,10 +573,58 @@ class AgnesPetWindow(QWidget):
         estado = "Activo" if self._observer_active else "Inactivo"
         return f"⚡ Observador Acción en Tiempo Real (F10) [{estado}]"
 
+    def _mic_menu_text(self) -> str:
+        estado = "Escuchando" if self._mic_active else "Silenciado"
+        return f"🎙️ Micrófono Abierto (F8) [{estado}]"
+
     def set_observer_active_ui(self, active: bool) -> None:
         self._observer_active = active
         if self._tray_observer_act is not None:
             self._tray_observer_act.setText(self._observer_menu_text())
+
+    def set_mic_active_ui(self, active: bool, flash: bool = False) -> None:
+        self._mic_active = bool(active)
+        self.mic_bubble.set_listening(self._mic_active)
+        if self._tray_mic_act is not None:
+            self._tray_mic_act.setText(self._mic_menu_text())
+        if flash:
+            self._show_mic_bubble()
+            self._mic_hide_timer.start(1800)
+
+    def _position_mic_bubble(self) -> None:
+        bounds = self._screen_bounds()
+        bx = self.x() + (self.win_w - self.mic_bubble.width()) // 2
+        by = self.y() + self.render_pad - self.mic_bubble.height() + 8
+        bx = max(bounds.left() + 6, min(bx, bounds.right() - self.mic_bubble.width() - 6))
+        if by < bounds.top() + 6:
+            by = self.y() + self.win_h - self.render_pad
+        self.mic_bubble.move(bx, by)
+
+    def _show_mic_bubble(self) -> None:
+        self._mic_hide_timer.stop()
+        self._position_mic_bubble()
+        self.mic_bubble.show()
+        self.mic_bubble.raise_()
+
+    def _on_mic_bubble_hovered(self, inside: bool) -> None:
+        if inside:
+            self._mic_hide_timer.stop()
+        else:
+            self._mic_hide_timer.start(400)
+
+    def _hide_mic_bubble_if_outside(self) -> None:
+        cursor = QCursor.pos()
+        if self.geometry().contains(cursor) or self.mic_bubble.geometry().contains(cursor):
+            return
+        self.mic_bubble.hide()
+
+    def enterEvent(self, event) -> None:
+        self._show_mic_bubble()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._mic_hide_timer.start(400)
+        super().leaveEvent(event)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -721,6 +897,8 @@ class AgnesPetWindow(QWidget):
             menu = QMenu(self)
             center_act = QAction("Traer Agnes al frente / Centrar", self)
             center_act.triggered.connect(self.bring_to_front_and_center)
+            mic_act = QAction(self._mic_menu_text(), self)
+            mic_act.triggered.connect(self.mic_toggle_requested.emit)
             game_act = QAction("🎮 Analizar turno de juego (F9)", self)
             game_act.triggered.connect(self.game_analyze_requested.emit)
             obs_act = QAction(self._observer_menu_text(), self)
@@ -730,6 +908,7 @@ class AgnesPetWindow(QWidget):
             quit_act = QAction("Salir de Agnes AI", self)
             quit_act.triggered.connect(QGuiApplication.quit)
             menu.addAction(center_act)
+            menu.addAction(mic_act)
             menu.addAction(game_act)
             menu.addAction(obs_act)
             menu.addAction(chat_act)

@@ -26,6 +26,7 @@ from .config_loader import ROOT_DIR, load_agnes_config
 from .pet_window import AgnesPetWindow, PetState
 from .telegram_bridge import start_telegram_bridge
 from .voice import AgnesVoice
+from .voice_listener import VoiceListener
 
 
 class BrainWorker(QObject):
@@ -108,6 +109,8 @@ class AgnesAppController(QObject):
     confirmation_requested = pyqtSignal(str, str, object)
     pet_visibility_requested = pyqtSignal(bool, object)
     observer_event_received = pyqtSignal(str, str)
+    voice_transcript_received = pyqtSignal(str)
+    mic_state_changed = pyqtSignal(bool)
 
     def __init__(self) -> None:
         super().__init__()
@@ -145,7 +148,23 @@ class AgnesAppController(QObject):
         self.window.ptt_triggered.connect(self.handle_mic_request)
         self.window.game_analyze_requested.connect(self.handle_game_analysis)
         self.window.action_observer_toggle_requested.connect(self.toggle_action_observer)
+        self.window.mic_toggle_requested.connect(self.toggle_open_mic)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
+
+        self.voice_transcript_received.connect(
+            self.handle_user_message, Qt.ConnectionType.QueuedConnection
+        )
+        self.mic_state_changed.connect(
+            lambda active: self.window.set_mic_active_ui(active, flash=True),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.voice_listener = VoiceListener(
+            on_transcript=self.voice_transcript_received.emit,
+            is_agnes_speaking=self.voice.is_speaking,
+            on_state_changed=self.mic_state_changed.emit,
+        )
+        self.window.set_mic_active_ui(self.voice_listener.is_listening(), flash=False)
+        self.voice_listener.start()
 
         # Precarga silenciosa de clips instantáneos para combate (<50ms)
         threading.Thread(
@@ -154,7 +173,13 @@ class AgnesAppController(QObject):
 
         # Puente móvil de Telegram (opcional si hay token e ID en .env)
         self.telegram_bridge = (
-            start_telegram_bridge(self.brain, self.voice) if self.brain is not None else None
+            start_telegram_bridge(
+                self.brain,
+                self.voice,
+                mic_control_callback=self._set_open_mic,
+            )
+            if self.brain is not None
+            else None
         )
 
         # Temporizador Pomodoro / descanso (por defecto 90 minutos)
@@ -235,6 +260,7 @@ class AgnesAppController(QObject):
         self._run_in_thread(worker)
 
     def _on_brain_reply(self, reply: str) -> None:
+        self.voice_listener.notify_agnes_replied()
         self.window.chat_bar.set_response(reply)
         self.window.start_talking()
 
@@ -265,6 +291,14 @@ class AgnesAppController(QObject):
     def toggle_action_observer(self) -> None:
         active = self.action_observer.toggle()
         self.window.set_observer_active_ui(active)
+
+    def _set_open_mic(self, enabled: bool) -> bool:
+        return self.voice_listener.set_listening(enabled)
+
+    def toggle_open_mic(self) -> None:
+        active = self.voice_listener.toggle()
+        self.window.set_mic_active_ui(active, flash=True)
+        self.voice.play_wav("petted.wav" if active else "click.wav")
 
     def _control_action_observer(self, action: str, target_state: bool | None) -> dict:
         if action == "set":

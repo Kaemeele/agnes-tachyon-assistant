@@ -49,11 +49,13 @@ class TelegramBridge:
         allowed_user_id: int,
         brain: AgnesBrain,
         voice: AgnesVoice,
+        mic_control_callback=None,
     ) -> None:
         self.token = token
         self.allowed_user_id = allowed_user_id
         self.brain = brain
         self.voice = voice
+        self.mic_control_callback = mic_control_callback
         self.audio_mode = False
 
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -149,8 +151,31 @@ class TelegramBridge:
             "• Escríbeme cualquier consulta.\n"
             "• /voz <mensaje> — Responde con nota de voz en español.\n"
             "• /audio — Activa o desactiva notas de voz automáticas.\n"
+            "• /mic_on — Enciende el micrófono abierto en tu PC.\n"
+            "• /mic_off — Silencia el micrófono abierto en tu PC.\n"
             "• /pantalla — Envía una captura actual de tu PC."
         )
+
+    async def _cmd_mic_on(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        if self.mic_control_callback is None:
+            await update.message.reply_text("⚠️ El control de micrófono abierto no está disponible.")
+            return
+        active = await asyncio.to_thread(self.mic_control_callback, True)
+        if active:
+            await update.message.reply_text("🎙️ Micrófono abierto activado en el PC (di 'Agnes' para hablar).")
+        else:
+            await update.message.reply_text("⚠️ No se pudo activar el micrófono abierto (verifica GROQ_API_KEY).")
+
+    async def _cmd_mic_off(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or update.message is None:
+            return
+        if self.mic_control_callback is None:
+            await update.message.reply_text("⚠️ El control de micrófono abierto no está disponible.")
+            return
+        await asyncio.to_thread(self.mic_control_callback, False)
+        await update.message.reply_text("🔇 Micrófono abierto silenciado en el PC.")
 
     async def _cmd_audio_toggle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or update.message is None:
@@ -307,6 +332,8 @@ class TelegramBridge:
 
         app.add_handler(CommandHandler("start", self._cmd_start))
         app.add_handler(CommandHandler("audio", self._cmd_audio_toggle))
+        app.add_handler(CommandHandler("mic_on", self._cmd_mic_on))
+        app.add_handler(CommandHandler("mic_off", self._cmd_mic_off))
         app.add_handler(CommandHandler("pantalla", self._cmd_pantalla))
         app.add_handler(CommandHandler("voz", self._cmd_voz))
         app.add_handler(CallbackQueryHandler(self._on_callback))
@@ -373,7 +400,11 @@ class TelegramBridge:
         self._thread.start()
 
 
-def start_telegram_bridge(brain: AgnesBrain, voice: AgnesVoice) -> TelegramBridge | None:
+def start_telegram_bridge(
+    brain: AgnesBrain,
+    voice: AgnesVoice,
+    mic_control_callback=None,
+) -> TelegramBridge | None:
     """Inicia el bot de Telegram en segundo plano si están configurados token e ID."""
     load_dotenv(ROOT_DIR / ".env", override=False)
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -386,6 +417,12 @@ def start_telegram_bridge(brain: AgnesBrain, voice: AgnesVoice) -> TelegramBridg
         print("[TelegramBridge] TELEGRAM_ALLOWED_USER_ID debe ser numérico.", flush=True)
         return None
 
-    bridge = TelegramBridge(token=token, allowed_user_id=allowed_uid, brain=brain, voice=voice)
+    bridge = TelegramBridge(
+        token=token,
+        allowed_user_id=allowed_uid,
+        brain=brain,
+        voice=voice,
+        mic_control_callback=mic_control_callback,
+    )
     bridge.start()
     return bridge
