@@ -1,0 +1,147 @@
+"""Fase 1 del Modo Gamer: Copiloto Táctico para Juegos por Turnos."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from typing import TYPE_CHECKING, Any
+
+from google.genai import types as genai_types
+
+if TYPE_CHECKING:
+    from .brain import AgnesBrain
+
+
+KNOWN_GAMES = {
+    "honkai: star rail": "Honkai: Star Rail",
+    "honkai star rail": "Honkai: Star Rail",
+    "star rail": "Honkai: Star Rail",
+    "wild & tame": "Wild & Tame",
+    "wild and tame": "Wild & Tame",
+    "slay the spire": "Slay the Spire",
+    "hearthstone": "Hearthstone",
+    "balatro": "Balatro",
+    "magic: the gathering": "Magic: The Gathering",
+    "limbus company": "Limbus Company",
+    "persona": "Persona",
+}
+
+
+class GameCopilot:
+    """Analiza turnos de juegos por captura de pantalla y aprende estrategias en SQLite."""
+
+    def __init__(self, brain: AgnesBrain) -> None:
+        self.brain = brain
+
+    @staticmethod
+    def normalizar_nombre_juego(titulo_ventana: str) -> str:
+        raw = (titulo_ventana or "").strip()
+        if not raw:
+            return "Juego Desconocido"
+        low = raw.lower()
+        for key, canonical in KNOWN_GAMES.items():
+            if key in low:
+                return canonical
+
+        # Quitar sufijos típicos de navegadores o launchers
+        cleaned = re.sub(
+            r"\s*[-—|]\s*(Google Chrome|Microsoft Edge|Mozilla Firefox|Opera|Steam|Epic Games).*$",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip()
+        return cleaned[:60] or "Juego Desconocido"
+
+    def aprender_estrategia_juego(self, juego: str, estrategia: str) -> dict[str, Any]:
+        juego_norm = self.normalizar_nombre_juego(juego)
+        categoria = f"juego:{juego_norm}"
+        saved = self.brain.memory.guardar_leccion(
+            categoria=categoria,
+            contexto=f"Estrategia táctica para {juego_norm}",
+            regla_aprendida=estrategia,
+        )
+        return {
+            "ok": True,
+            "juego": juego_norm,
+            "categoria": categoria,
+            "guardado_o_actualizado": saved,
+            "regla": estrategia.strip(),
+        }
+
+    def obtener_estrategias_juego(self, juego: str, limit: int = 5) -> list[str]:
+        juego_norm = self.normalizar_nombre_juego(juego)
+        categoria = f"juego:{juego_norm}"
+        with sqlite3.connect(self.brain.memory.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT regla_aprendida
+                FROM lecciones_aprendidas
+                WHERE LOWER(categoria) = LOWER(?)
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (categoria, limit),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def analizar_turno_actual(self, pregunta_usuario: str = "") -> dict[str, Any]:
+        if not self.brain.gemini_client:
+            return {
+                "ok": False,
+                "error": "Falta GEMINI_API_KEY en .env para el análisis visual de partidas.",
+            }
+
+        win_info = self.brain._obtener_ventana_activa()
+        win_title = str(win_info.get("titulo", "Escritorio"))
+        juego = self.normalizar_nombre_juego(win_title)
+        estrategias = self.obtener_estrategias_juego(juego, limit=5)
+
+        try:
+            jpeg_bytes, width, height = self.brain.capture_screen_bytes()
+        except Exception as exc:
+            return {"ok": False, "juego": juego, "error": str(exc)}
+
+        estrategias_txt = (
+            "\n".join(f"- {e}" for e in estrategias)
+            if estrategias
+            else "Ninguna estrategia previa registrada aún."
+        )
+        extra_q = f"\nPregunta específica del jugador: {pregunta_usuario.strip()}" if pregunta_usuario.strip() else ""
+
+        prompt = (
+            f"Eres Agnes Tachyon actuando como Copiloto Táctico de Juegos por Turnos para '{juego}' "
+            f"(ventana: '{win_title}').\n"
+            f"Estrategias aprendidas de partidas anteriores:\n{estrategias_txt}\n"
+            f"{extra_q}\n\n"
+            "INSTRUCCIONES:\n"
+            "1) Resume brevemente el estado actual visible en pantalla (HP, energía/puntos de habilidad, "
+            "cartas o habilidades disponibles y estado enemigo).\n"
+            "2) Da la MEJOR jugada recomendada en máximo 2 o 3 frases directas y accionables.\n"
+            "3) Mantén la personalidad entusiasta de Agnes Tachyon en español latinoamericano neutro "
+            "(sin markdown pesado para poder leerse en voz alta)."
+        )
+
+        last_err: Exception | None = None
+        for model_id in ("gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite"):
+            try:
+                resp = self.brain.gemini_client.models.generate_content(
+                    model=model_id,
+                    contents=[
+                        prompt,
+                        genai_types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    ],
+                )
+                consejo = (resp.text or "").strip()
+                if consejo:
+                    return {
+                        "ok": True,
+                        "juego": juego,
+                        "resolucion": f"{width}x{height}",
+                        "estrategias_usadas": len(estrategias),
+                        "consejo": consejo,
+                    }
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        return {"ok": False, "juego": juego, "error": f"No se pudo analizar el turno: {last_err}"}

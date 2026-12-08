@@ -80,6 +80,27 @@ class MicWorker(QObject):
             self.failed.emit(f"No pude escucharte bien, conejillo de indias: {exc}")
 
 
+class GameCopilotWorker(QObject):
+    """Ejecuta el análisis táctico de turno en segundo plano."""
+
+    finished = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, brain: AgnesBrain) -> None:
+        super().__init__()
+        self.brain = brain
+
+    def run(self) -> None:
+        try:
+            res = self.brain.game_copilot.analizar_turno_actual()
+            if res.get("ok"):
+                self.finished.emit(f"🎮 [{res.get('juego', 'Juego')}]\n{res['consejo']}")
+            else:
+                self.failed.emit(f"⚠️ {res.get('error', 'No se pudo analizar el turno.')}")
+        except Exception as exc:
+            self.failed.emit(f"⚠️ Error en Copiloto Gamer: {exc}")
+
+
 class AgnesAppController(QObject):
     """Conecta la ventana PyQt6, el cerebro Gemini y el sistema de audio."""
 
@@ -114,6 +135,7 @@ class AgnesAppController(QObject):
         self.window.chat_message_submitted.connect(self.handle_user_message)
         self.window.mic_requested.connect(self.handle_mic_request)
         self.window.ptt_triggered.connect(self.handle_mic_request)
+        self.window.game_analyze_requested.connect(self.handle_game_analysis)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
 
         # Puente móvil de Telegram (opcional si hay token e ID en .env)
@@ -217,6 +239,20 @@ class AgnesAppController(QObject):
         mic_worker.recognized.connect(self.handle_user_message)
         mic_worker.failed.connect(self._on_brain_error)
         self._run_in_thread(mic_worker)
+
+    def handle_game_analysis(self) -> None:
+        if self.brain is None:
+            self.window.chat_bar.set_response("Falta configurar una API key en .env.")
+            return
+        self.voice.stop_speaking()
+        if not self.window.chat_bar.isVisible():
+            self.window.toggle_chat_bar()
+        self.window.chat_bar.set_busy(True, "🎮 Analizando turno de juego...")
+        self.window.set_state(PetState.EMOTE, anim_name="emote4", play_sfx=False)
+        worker = GameCopilotWorker(self.brain)
+        worker.finished.connect(self._on_brain_reply)
+        worker.failed.connect(self._on_brain_error)
+        self._run_in_thread(worker)
 
     def show(self) -> None:
         self.window.ensure_visible_on_screen()

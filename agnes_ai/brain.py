@@ -32,6 +32,7 @@ from google.genai import types as genai_types
 from openai import OpenAI
 
 from .config_loader import ROOT_DIR
+from .game_copilot import GameCopilot
 from .rag import LocalProjectRAG
 
 
@@ -486,6 +487,46 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "analizar_pantalla_juego",
+        "description": (
+            "Modo Gamer: captura la pantalla del juego por turnos actual (ej. Honkai: Star Rail, Wild & Tame), "
+            "consulta estrategias previas en memoria_agnes.db y recomienda la mejor jugada del turno."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Pregunta opcional del jugador (ej. 'qué carta jugar' o 'qué habilidad usar').",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "guardar_estrategia_juego",
+        "description": (
+            "Guarda una estrategia, combo, regla o debilidad de enemigo para un juego específico en "
+            "lecciones_aprendidas (categoría juego:<nombre>)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "juego": {
+                    "type": "string",
+                    "description": "Nombre del juego, ej. 'Honkai: Star Rail' o 'Wild & Tame'.",
+                },
+                "regla": {
+                    "type": "string",
+                    "description": "Estrategia, combo o consejo táctico a recordar.",
+                },
+            },
+            "required": ["juego", "regla"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "crear_archivo_proyecto",
         "description": (
             "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
@@ -767,6 +808,7 @@ class AgnesBrain:
     ) -> None:
         self.memory = AgnesMemory()
         self.rag = LocalProjectRAG()
+        self.game_copilot = GameCopilot(self)
         self.confirm_callback = confirm_callback
         self.hide_pet_callback = hide_pet_callback
         self._attached_files: set[Path] = set()
@@ -1843,6 +1885,15 @@ class AgnesBrain:
             return self.memory.listar_lecciones()
         if name == "eliminar_aprendizaje":
             return self.memory.eliminar_leccion(id_leccion=int(args.get("id_leccion", 0)))
+        if name == "analizar_pantalla_juego":
+            return self.game_copilot.analizar_turno_actual(
+                pregunta_usuario=str(args.get("consulta", ""))
+            )
+        if name == "guardar_estrategia_juego":
+            return self.game_copilot.aprender_estrategia_juego(
+                juego=str(args.get("juego", "")),
+                estrategia=str(args.get("regla", "")),
+            )
         if name == "crear_archivo_proyecto":
             return crear_archivo_proyecto(
                 ruta_relativa=str(args.get("ruta_relativa", "")),

@@ -260,6 +260,7 @@ class AgnesPetWindow(QWidget):
     chat_message_submitted = pyqtSignal(str)
     mic_requested = pyqtSignal()
     ptt_triggered = pyqtSignal()
+    game_analyze_requested = pyqtSignal()
 
     def __init__(self, config: AgnesConfig) -> None:
         super().__init__()
@@ -373,16 +374,16 @@ class AgnesPetWindow(QWidget):
 
     def _start_ptt_listener(self) -> None:
         raw_hotkey = os.getenv("PTT_HOTKEY", "ctrl+shift+space").strip().lower()
-        if not raw_hotkey:
-            return
         try:
             from pynput import keyboard
 
-            parts = [p.strip() for p in raw_hotkey.split("+") if p.strip()]
-            formatted = "+".join(f"<{p}>" if len(p) > 1 else p for p in parts)
-            self._ptt_listener = keyboard.GlobalHotKeys(
-                {formatted: lambda: self.ptt_triggered.emit()}
-            )
+            hotkeys: dict[str, object] = {"<f9>": lambda: self.game_analyze_requested.emit()}
+            if raw_hotkey:
+                parts = [p.strip() for p in raw_hotkey.split("+") if p.strip()]
+                formatted = "+".join(f"<{p}>" if len(p) > 1 else p for p in parts)
+                hotkeys[formatted] = lambda: self.ptt_triggered.emit()
+
+            self._ptt_listener = keyboard.GlobalHotKeys(hotkeys)
             self._ptt_listener.daemon = True
             self._ptt_listener.start()
         except Exception as exc:
@@ -415,11 +416,14 @@ class AgnesPetWindow(QWidget):
         tray_menu = QMenu(self)
         center_act = QAction("Traer Agnes al frente / Centrar", self)
         center_act.triggered.connect(self.bring_to_front_and_center)
+        game_act = QAction("🎮 Analizar turno de juego (F9)", self)
+        game_act.triggered.connect(self.game_analyze_requested.emit)
         chat_act = QAction("Abrir / Cerrar Chat", self)
         chat_act.triggered.connect(self.toggle_chat_bar)
         quit_act = QAction("Salir de Agnes AI", self)
         quit_act.triggered.connect(QGuiApplication.quit)
         tray_menu.addAction(center_act)
+        tray_menu.addAction(game_act)
         tray_menu.addAction(chat_act)
         tray_menu.addSeparator()
         tray_menu.addAction(quit_act)
@@ -699,11 +703,14 @@ class AgnesPetWindow(QWidget):
             menu = QMenu(self)
             center_act = QAction("Traer Agnes al frente / Centrar", self)
             center_act.triggered.connect(self.bring_to_front_and_center)
+            game_act = QAction("🎮 Analizar turno de juego (F9)", self)
+            game_act.triggered.connect(self.game_analyze_requested.emit)
             chat_act = QAction("Abrir / Cerrar Chat", self)
             chat_act.triggered.connect(self.toggle_chat_bar)
             quit_act = QAction("Salir de Agnes AI", self)
             quit_act.triggered.connect(QGuiApplication.quit)
             menu.addAction(center_act)
+            menu.addAction(game_act)
             menu.addAction(chat_act)
             menu.addAction(quit_act)
             menu.exec(QCursor.pos())
