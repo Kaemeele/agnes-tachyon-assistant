@@ -53,18 +53,21 @@ def _load_trimmed_mood_pixmap(path: Path, target_w: int) -> QPixmap | None:
     max_x, max_y = -1, -1
     for y in range(h):
         for x in range(w):
-            if img.pixelColor(x, y).alpha() > 0:
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-                if y < min_y:
-                    min_y = y
-                if y > max_y:
-                    max_y = y
+            c = img.pixelColor(x, y)
+            if c.alpha() == 0 or (c.red() > 245 and c.green() > 245 and c.blue() > 245):
+                img.setPixelColor(x, y, QColor(0, 0, 0, 0))
+                continue
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
     if max_x >= min_x and max_y >= min_y:
-        pix = pix.copy(QRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
-    return pix.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
+        img = img.copy(QRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    return QPixmap.fromImage(img).scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
 
 
 class PetState(str, Enum):
@@ -299,9 +302,8 @@ class AgnesPetWindow(QWidget):
         self.sprite_h = int(self.cfg.frame_height * self.scale_factor)
         # Margen transparente en los 4 lados para evitar recortes de manos o antialiasing
         self.render_pad = max(16, int(24 * self.scale_factor))
-        self._mood_bottom_pad = 36
         self.win_w = self.sprite_w + 2 * self.render_pad
-        self.win_h = self.sprite_h + 2 * self.render_pad + self._mood_bottom_pad
+        self.win_h = self.sprite_h + 2 * self.render_pad
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -317,8 +319,8 @@ class AgnesPetWindow(QWidget):
         self._tray_mic_act: QAction | None = None
         self._ptt_listener = None
         self._press_global_pos: QPoint | None = None
-        self._mood_great_pix = _load_trimmed_mood_pixmap(ASSETS_DIR / "Great.png", 76)
-        self._mood_awful_pix = _load_trimmed_mood_pixmap(ASSETS_DIR / "Awful.png", 110)
+        self._mood_great_pix = _load_trimmed_mood_pixmap(ASSETS_DIR / "Great.png", 58)
+        self._mood_awful_pix = _load_trimmed_mood_pixmap(ASSETS_DIR / "Awful.png", 58)
         self._mood_rect = QRect()
         self._closing_mood = False
 
@@ -751,8 +753,8 @@ class AgnesPetWindow(QWidget):
 
         mood_pix = self._mood_awful_pix if self._closing_mood else self._mood_great_pix
         if mood_pix is not None:
-            mx = (self.win_w - mood_pix.width()) // 2
-            my = min(self.render_pad + pix.height() + 4, self.win_h - mood_pix.height() - 2)
+            mx = bx - mood_pix.width() - 6
+            my = by + (badge_size - mood_pix.height()) // 2
             self._mood_rect = QRect(mx, my, mood_pix.width(), mood_pix.height())
             painter.drawPixmap(mx, my, mood_pix)
         else:
