@@ -373,6 +373,7 @@ class AgnesPetWindow(QWidget):
     mic_requested = pyqtSignal()
     ptt_triggered = pyqtSignal()
     game_analyze_requested = pyqtSignal()
+    main_window_analyze_requested = pyqtSignal()
     action_observer_toggle_requested = pyqtSignal()
     mic_toggle_requested = pyqtSignal()
 
@@ -504,6 +505,7 @@ class AgnesPetWindow(QWidget):
             from pynput import keyboard
 
             hotkeys: dict[str, object] = {
+                "<f7>": lambda: self.main_window_analyze_requested.emit(),
                 "<f8>": lambda: self.mic_toggle_requested.emit(),
                 "<f9>": lambda: self.game_analyze_requested.emit(),
                 "<f10>": lambda: self.action_observer_toggle_requested.emit(),
@@ -559,6 +561,9 @@ class AgnesPetWindow(QWidget):
         quit_act.triggered.connect(QGuiApplication.quit)
         tray_menu.addAction(center_act)
         tray_menu.addAction(self._tray_mic_act)
+        win_act = QAction("🪟 Analizar ventana principal (F7)", self)
+        win_act.triggered.connect(self.main_window_analyze_requested.emit)
+        tray_menu.addAction(win_act)
         tray_menu.addAction(game_act)
         tray_menu.addAction(self._tray_observer_act)
         tray_menu.addAction(chat_act)
@@ -899,6 +904,8 @@ class AgnesPetWindow(QWidget):
             center_act.triggered.connect(self.bring_to_front_and_center)
             mic_act = QAction(self._mic_menu_text(), self)
             mic_act.triggered.connect(self.mic_toggle_requested.emit)
+            win_act = QAction("🪟 Analizar ventana principal (F7)", self)
+            win_act.triggered.connect(self.main_window_analyze_requested.emit)
             game_act = QAction("🎮 Analizar turno de juego (F9)", self)
             game_act.triggered.connect(self.game_analyze_requested.emit)
             obs_act = QAction(self._observer_menu_text(), self)
@@ -909,6 +916,7 @@ class AgnesPetWindow(QWidget):
             quit_act.triggered.connect(QGuiApplication.quit)
             menu.addAction(center_act)
             menu.addAction(mic_act)
+            menu.addAction(win_act)
             menu.addAction(game_act)
             menu.addAction(obs_act)
             menu.addAction(chat_act)

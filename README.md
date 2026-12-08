@@ -45,3 +45,13 @@ Asistente de escritorio v2.0 con PyQt6, spritesheets nativos (`Release/`), visi�
    $sc.Save()
    ```
    *(También puedes abrir la carpeta ejecutando `Win + R` → `shell:startup`.)*
+
+## Atajos globales y comandos rápidos
+
+| Atajo / Comando | Acción |
+| --- | --- |
+| **`F7`** (o *"Agnes, analiza esta ventana"*) | Captura y analiza únicamente la ventana principal (activa o mayor área visible) |
+| **`F8`** / Clic en globo manga / `/mic_on`, `/mic_off` | Enciende o silencia el micrófono abierto con escucha continua (VAD + wake word `"Agnes"`) |
+| **`F9`** | Copiloto Táctico de Juegos por Turnos (`GameCopilot`) |
+| **`F10`** | Observador de Acción en Tiempo Real (`ActionObserver`) |
+| **`Ctrl + Shift + Space`** | Push-to-Talk manual (`PTT_HOTKEY`) |

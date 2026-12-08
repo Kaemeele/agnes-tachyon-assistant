@@ -25,6 +25,7 @@ from .brain import AgnesBrain
 from .config_loader import ROOT_DIR, load_agnes_config
 from .pet_window import AgnesPetWindow, PetState
 from .telegram_bridge import start_telegram_bridge
+from .vision import analizar_ventana_principal
 from .voice import AgnesVoice
 from .voice_listener import VoiceListener
 
@@ -80,6 +81,27 @@ class MicWorker(QObject):
             self.recognized.emit(text)
         except Exception as exc:
             self.failed.emit(f"No pude escucharte bien, conejillo de indias: {exc}")
+
+
+class MainWindowWorker(QObject):
+    """Captura y analiza la ventana principal (F7) en segundo plano."""
+
+    finished = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, brain: AgnesBrain) -> None:
+        super().__init__()
+        self.brain = brain
+
+    def run(self) -> None:
+        try:
+            res = analizar_ventana_principal(self.brain)
+            if res.get("ok"):
+                self.finished.emit(f"🪟 [{res.get('titulo', 'Ventana')}]\n{res['analisis']}")
+            else:
+                self.failed.emit(f"⚠️ {res.get('error', 'No se pudo analizar la ventana principal.')}")
+        except Exception as exc:
+            self.failed.emit(f"⚠️ Error al analizar ventana principal: {exc}")
 
 
 class GameCopilotWorker(QObject):
@@ -147,6 +169,7 @@ class AgnesAppController(QObject):
         self.window.mic_requested.connect(self.handle_mic_request)
         self.window.ptt_triggered.connect(self.handle_mic_request)
         self.window.game_analyze_requested.connect(self.handle_game_analysis)
+        self.window.main_window_analyze_requested.connect(self.handle_main_window_analysis)
         self.window.action_observer_toggle_requested.connect(self.toggle_action_observer)
         self.window.mic_toggle_requested.connect(self.toggle_open_mic)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
@@ -308,6 +331,21 @@ class AgnesAppController(QObject):
                 self.action_observer.stop()
             self.window.set_observer_active_ui(self.action_observer.is_running())
         return {"ok": True, **self.action_observer.status()}
+
+    def handle_main_window_analysis(self) -> None:
+        if self.brain is None:
+            self.window.chat_bar.set_response("Falta configurar una API key en .env.")
+            return
+        self.voice.stop_speaking()
+        self.voice.play_wav("click.wav")
+        if not self.window.chat_bar.isVisible():
+            self.window.toggle_chat_bar()
+        self.window.chat_bar.set_busy(True, "🪟 Capturando ventana principal...")
+        self.window.set_state(PetState.EMOTE, anim_name="emote4", play_sfx=False)
+        worker = MainWindowWorker(self.brain)
+        worker.finished.connect(self._on_brain_reply)
+        worker.failed.connect(self._on_brain_error)
+        self._run_in_thread(worker)
 
     def handle_game_analysis(self) -> None:
         if self.brain is None:

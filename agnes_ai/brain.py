@@ -34,6 +34,7 @@ from openai import OpenAI
 from .config_loader import ROOT_DIR
 from .game_copilot import GameCopilot
 from .rag import LocalProjectRAG
+from .vision import analizar_ventana_principal
 
 
 load_dotenv(ROOT_DIR / ".env")
@@ -483,6 +484,25 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
                 },
             },
             "required": ["id_leccion"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "analizar_ventana_principal",
+        "description": (
+            "Captura y analiza únicamente la ventana principal del usuario (ventana activa o la de mayor área "
+            "visible en pantalla, excluyendo el overlay de Agnes). Úsala cuando el usuario diga 'analiza esta ventana', "
+            "'qué ves en la ventana principal' o pida ayuda sobre lo que tiene abierto."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Pregunta o enfoque opcional sobre la ventana principal.",
+                },
+            },
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -2010,6 +2030,10 @@ class AgnesBrain:
             return self.memory.listar_lecciones()
         if name == "eliminar_aprendizaje":
             return self.memory.eliminar_leccion(id_leccion=int(args.get("id_leccion", 0)))
+        if name == "analizar_ventana_principal":
+            return analizar_ventana_principal(
+                self, pregunta_usuario=str(args.get("consulta", ""))
+            )
         if name == "analizar_pantalla_juego":
             return self.game_copilot.analizar_turno_actual(
                 pregunta_usuario=str(args.get("consulta", ""))
