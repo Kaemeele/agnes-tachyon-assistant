@@ -854,7 +854,11 @@ class AgnesBrain:
             or "nvidia/nemotron-3.5-lightning:free"
         )
         self.openrouter_client: OpenAI | None = (
-            OpenAI(api_key=self.openrouter_key, base_url="https://openrouter.ai/api/v1")
+            OpenAI(
+                api_key=self.openrouter_key,
+                base_url="https://openrouter.ai/api/v1",
+                timeout=15.0,
+            )
             if self.openrouter_key
             else None
         )
@@ -862,7 +866,11 @@ class AgnesBrain:
         self.groq_key = os.getenv("GROQ_API_KEY", "").strip()
         self.groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
         self.groq_client: OpenAI | None = (
-            OpenAI(api_key=self.groq_key, base_url="https://api.groq.com/openai/v1")
+            OpenAI(
+                api_key=self.groq_key,
+                base_url="https://api.groq.com/openai/v1",
+                timeout=15.0,
+            )
             if self.groq_key
             else None
         )
@@ -873,11 +881,13 @@ class AgnesBrain:
 
         self.gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.gemini_model = (
-            os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview").strip()
-            or "gemini-3.1-flash-lite-preview"
+            os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+            or "gemini-3.1-flash-lite"
         )
         self.gemini_client: genai.Client | None = (
-            genai.Client(api_key=self.gemini_key) if self.gemini_key else None
+            genai.Client(api_key=self.gemini_key, http_options={"timeout": 18000})
+            if self.gemini_key
+            else None
         )
         self._last_interaction_id: str | None = None
         self.enable_debate = (

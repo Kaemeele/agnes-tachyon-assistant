@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
+import socket
 import tempfile
 import threading
+import traceback
 import uuid
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
@@ -23,7 +27,17 @@ from telegram.ext import (
 )
 
 from .brain import AgnesBrain
+from .config_loader import ROOT_DIR
 from .voice import AgnesVoice
+
+
+LOG_PATH = ROOT_DIR / "telegram_bridge.log"
+_tg_logger = logging.getLogger("agnes.telegram")
+if not _tg_logger.handlers:
+    _tg_logger.setLevel(logging.INFO)
+    _fh = logging.FileHandler(LOG_PATH, encoding="utf-8")
+    _fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    _tg_logger.addHandler(_fh)
 
 
 class TelegramBridge:
@@ -160,11 +174,14 @@ class TelegramBridge:
 
     async def _process_chat(self, update: Update, prompt: str, send_voice: bool) -> None:
         assert update.message is not None
+        _tg_logger.info("Mensaje recibido (user_id=%s): %s", self.allowed_user_id, prompt[:200])
         try:
             reply = await asyncio.to_thread(
                 self.brain.ask, prompt, self._remote_confirm, send_voice
             )
+            _tg_logger.info("Respuesta generada (%d chars)", len(reply))
         except Exception as exc:
+            _tg_logger.error("Error en brain.ask: %s\n%s", exc, traceback.format_exc())
             await update.message.reply_text(f"⚠️ Error en el laboratorio: {exc}")
             return
 
@@ -250,14 +267,21 @@ class TelegramBridge:
     async def _on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or update.message is None:
             return
-        text = (update.message.text or "").strip()
-        if not text:
-            return
-        send_voice = self.audio_mode
-        if text.lower().startswith("/voz "):
-            text = text[5:].strip()
-            send_voice = True
-        await self._process_chat(update, text, send_voice=send_voice)
+        try:
+            text = (update.message.text or "").strip()
+            if not text:
+                return
+            send_voice = self.audio_mode
+            if text.lower().startswith("/voz "):
+                text = text[5:].strip()
+                send_voice = True
+            await self._process_chat(update, text, send_voice=send_voice)
+        except Exception as exc:
+            _tg_logger.error("Error inesperado en _on_text: %s\n%s", exc, traceback.format_exc())
+            try:
+                await update.message.reply_text(f"⚠️ Error procesando mensaje: {exc}")
+            except Exception:
+                pass
 
     async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         err = context.error
@@ -286,10 +310,21 @@ class TelegramBridge:
         await app.start()
         assert app.updater is not None
         await app.updater.start_polling(drop_pending_updates=True)
+        _tg_logger.info(
+            "Polling iniciado correctamente (@%s, user_id=%s)", me.username, self.allowed_user_id
+        )
         print(
             f"[TelegramBridge] Polling iniciado correctamente (@{me.username}, user_id={self.allowed_user_id})",
             flush=True,
         )
+        try:
+            await app.bot.send_message(
+                chat_id=self.allowed_user_id,
+                text=f"🟢 Agnes reconectada en {socket.gethostname()}",
+            )
+            _tg_logger.info("Mensaje de reconexión enviado a user_id=%s", self.allowed_user_id)
+        except Exception as exc:
+            _tg_logger.warning("No se pudo enviar aviso de reconexión: %s", exc)
 
         try:
             while True:
@@ -331,6 +366,7 @@ class TelegramBridge:
 
 def start_telegram_bridge(brain: AgnesBrain, voice: AgnesVoice) -> TelegramBridge | None:
     """Inicia el bot de Telegram en segundo plano si están configurados token e ID."""
+    load_dotenv(ROOT_DIR / ".env", override=False)
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     raw_uid = os.getenv("TELEGRAM_ALLOWED_USER_ID", "").strip()
     if not token or not raw_uid:
