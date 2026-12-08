@@ -1502,8 +1502,8 @@ class AgnesBrain:
             return {"ok": False, "error": f"No se pudo completar la búsqueda web: {exc}"}
 
     @staticmethod
-    def _resolve_youtube_watch_url(consulta: str) -> tuple[str, str | None]:
-        """Consulta resultados de YouTube y extrae el primer videoId orgánico."""
+    def _resolve_youtube_watch_url(consulta: str) -> tuple[str, str | None, str | None]:
+        """Consulta resultados de YouTube y extrae el primer videoId orgánico y su título."""
         search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(
             consulta.strip()
         )
@@ -1530,54 +1530,71 @@ class AgnesBrain:
             ) or re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
             if match:
                 vid = match.group(1)
-                return f"https://www.youtube.com/watch?v={vid}", vid
+                watch_url = f"https://www.youtube.com/watch?v={vid}"
+                title: str | None = None
+                snippet = html[match.start(): match.start() + 3500]
+                t_match = re.search(
+                    r'"title":\s*\{\s*"runs":\s*\[\s*\{\s*"text":\s*"((?:\\.|[^"\\])*)"',
+                    snippet,
+                )
+                if t_match:
+                    try:
+                        title = json.loads(f'"{t_match.group(1)}"').strip()
+                    except Exception:
+                        title = t_match.group(1).strip()
+                if not title:
+                    try:
+                        oembed = requests.get(
+                            "https://www.youtube.com/oembed",
+                            params={"url": watch_url, "format": "json"},
+                            timeout=3,
+                        )
+                        if oembed.ok:
+                            title = str(oembed.json().get("title") or "").strip() or None
+                    except Exception:
+                        pass
+                return watch_url, vid, title
         except Exception:
             pass
-        return search_url, None
+        return search_url, None, None
 
     @staticmethod
     def _open_url_windows(url: str) -> bool:
-        """Abre una URL directamente en Chrome/Edge o navegador predeterminado en Windows."""
+        """Abre una URL en la sesión gráfica interactiva del usuario en Windows."""
         if os.name == "nt":
-            candidates = [
-                shutil.which("chrome"),
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                os.path.join(os.getenv("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
-                shutil.which("msedge"),
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            ]
-            for exe in candidates:
-                if exe and os.path.isfile(exe):
-                    try:
-                        subprocess.Popen([exe, url])
-                        return True
-                    except Exception:
-                        continue
+            try:
+                subprocess.Popen(["explorer.exe", url])
+                return True
+            except Exception:
+                pass
+            try:
+                rc = ctypes.windll.shell32.ShellExecuteW(None, "open", url, None, None, 1)
+                if rc > 32:
+                    return True
+            except Exception:
+                pass
             try:
                 os.startfile(url)  # type: ignore[attr-defined]
                 return True
             except Exception:
-                try:
-                    subprocess.Popen(["cmd", "/c", "start", "", url])
-                    return True
-                except Exception:
-                    pass
+                pass
         return webbrowser.open(url)
 
     def _reproducir_youtube(self, consulta: str) -> dict[str, Any]:
         raw = consulta.strip()
         if not raw:
             return {"ok": False, "error": "Consulta vacía para YouTube."}
-        target_url, video_id = self._resolve_youtube_watch_url(raw)
+        target_url, video_id, titulo = self._resolve_youtube_watch_url(raw)
         opened = self._open_url_windows(target_url)
+        titulo_real = titulo or raw
         return {
             "ok": opened,
             "consulta": raw,
+            "titulo": titulo_real,
             "video_id": video_id,
             "url": target_url,
             "reproduccion_directa": video_id is not None,
+            "mensaje": f"Reproduciendo en navegador: {titulo_real} ({target_url})",
         }
 
     @staticmethod
@@ -1719,12 +1736,12 @@ class AgnesBrain:
 
         # Último respaldo: búsqueda directa
         fallback_q = categoria.strip() or "lofi hip hop radio"
-        url, vid = AgnesBrain._resolve_youtube_watch_url(fallback_q)
+        url, vid, titulo = AgnesBrain._resolve_youtube_watch_url(fallback_q)
         return {
             "ok": True,
             "nivel": "respaldo_busqueda",
             "navegador": None,
-            "titulo": fallback_q,
+            "titulo": titulo or fallback_q,
             "video_id": vid,
             "url": url,
         }
