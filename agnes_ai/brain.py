@@ -906,7 +906,7 @@ class AgnesBrain:
             or "gemini-3.1-flash-lite"
         )
         self.gemini_client: genai.Client | None = (
-            genai.Client(api_key=self.gemini_key, http_options={"timeout": 8000})
+            genai.Client(api_key=self.gemini_key, http_options={"timeout": 25000})
             if self.gemini_key
             else None
         )
