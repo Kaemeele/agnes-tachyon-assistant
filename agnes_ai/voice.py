@@ -25,7 +25,7 @@ EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
 
 def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
     """Limpia sintaxis Markdown y conserva signos de emoción para una lectura natural."""
-    cleaned = re.sub(r"\n*⚙️\s*_Ejecutado en [^_]+_", "", text)
+    cleaned = re.sub(r"\n*⚙️\s*_Ejecutado en [^\n]+_", "", text)
     cleaned = re.sub(r"```[\s\S]*?```", " Revisa el código en la ventana. ", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
