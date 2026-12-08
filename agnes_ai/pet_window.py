@@ -173,22 +173,10 @@ class ChatBarWindow(QWidget):
         self.input_edit.setPlaceholderText("Escribe o arrastra un archivo aquí...")
         self.input_edit.returnPressed.connect(self._submit)
 
-        self.attach_btn = QPushButton("📎")
-        self.attach_btn.setToolTip("Adjuntar PDF, Office o archivo de código")
-        self.attach_btn.setFixedWidth(36)
-        self.attach_btn.clicked.connect(self._pick_file)
-
-        self.mic_btn = QPushButton("🎤")
-        self.mic_btn.setToolTip("Hablar por micrófono")
-        self.mic_btn.setFixedWidth(36)
-        self.mic_btn.clicked.connect(self.mic_requested.emit)
-
         self.send_btn = QPushButton("Enviar")
         self.send_btn.clicked.connect(self._submit)
 
         input_row.addWidget(self.input_edit, stretch=1)
-        input_row.addWidget(self.attach_btn)
-        input_row.addWidget(self.mic_btn)
         input_row.addWidget(self.send_btn)
 
         layout.addLayout(header)
@@ -254,8 +242,6 @@ class ChatBarWindow(QWidget):
     def set_busy(self, busy: bool, status_text: str | None = None) -> None:
         self.input_edit.setEnabled(not busy)
         self.send_btn.setEnabled(not busy)
-        self.mic_btn.setEnabled(not busy)
-        self.attach_btn.setEnabled(not busy)
         if status_text:
             self.response_box.setPlainText(status_text)
 
@@ -679,14 +665,55 @@ class AgnesPetWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.drawPixmap(self.render_pad, self.render_pad, pix)
 
-        dot_size = 14
+        badge_size = 26
         margin = 6
-        dot_x = self.render_pad + pix.width() - dot_size - margin
-        dot_y = self.render_pad + pix.height() - dot_size - margin
-        dot_color = QColor("#22C55E") if self._mic_active else QColor("#EF4444")
-        painter.setPen(QPen(QColor("#FFFFFF"), 2.0))
-        painter.setBrush(dot_color)
-        painter.drawEllipse(dot_x, dot_y, dot_size, dot_size)
+        bx = self.render_pad + pix.width() - badge_size - margin
+        by = self.render_pad + pix.height() - badge_size - margin
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(15, 23, 42, 217))
+        painter.drawEllipse(bx, by, badge_size, badge_size)
+
+        cx = bx + badge_size / 2.0
+        cy = by + badge_size / 2.0
+        color = QColor("#22C55E") if self._mic_active else QColor("#EF4444")
+        pen = QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+        # Cápsula del micrófono
+        cap_w, cap_h = 5.4, 9.2
+        cap_x = cx - cap_w / 2.0
+        cap_y = cy - 6.8
+        painter.setPen(pen)
+        painter.setBrush(color if self._mic_active else Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(
+            int(round(cap_x)) if False else cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            cap_w / 2.0,
+            cap_w / 2.0,
+        )
+
+        # Soporte en U
+        u_w, u_h = 9.4, 7.2
+        u_path = QPainterPath()
+        u_path.moveTo(cx - u_w / 2.0, cy - 2.0)
+        u_path.arcTo(cx - u_w / 2.0, cy - 2.0 - u_h / 2.0, u_w, u_h, 180, 180)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen)
+        painter.drawPath(u_path)
+
+        # Tallo y base
+        painter.drawLine(int(round(cx)), int(round(cy + 3.6)), int(round(cx)), int(round(cy + 6.4)))
+        painter.drawLine(int(round(cx - 3.5)), int(round(cy + 6.4)), int(round(cx + 3.5)), int(round(cy + 6.4)))
+
+        if not self._mic_active:
+            painter.drawLine(
+                int(round(cx - 6.5)),
+                int(round(cy - 6.5)),
+                int(round(cx + 6.5)),
+                int(round(cy + 6.5)),
+            )
 
     def _is_opaque_at(self, local_pos: QPoint) -> bool:
         pix = self._current_pixmap()
@@ -703,8 +730,7 @@ class AgnesPetWindow(QWidget):
         self.last_interaction_ts = time.monotonic()
         if event.button() == Qt.MouseButton.LeftButton:
             self.dragging = True
-            self._press_global_pos = event.globalPosition().toPoint()
-            self.drag_offset = self._press_global_pos - self.frameGeometry().topLeft()
+            self.drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self.set_state(PetState.GRABBED)
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
@@ -713,7 +739,7 @@ class AgnesPetWindow(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._is_opaque_at(event.position().toPoint()):
-            self.toggle_chat_bar()
+            self.mic_toggle_requested.emit()
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:
@@ -758,12 +784,6 @@ class AgnesPetWindow(QWidget):
             self.dragging = False
             self.vy = 0.0
             self.set_state(PetState.IDLE, play_sfx=False)
-            if (
-                self._press_global_pos is not None
-                and (event.globalPosition().toPoint() - self._press_global_pos).manhattanLength() < 6
-            ):
-                self.mic_toggle_requested.emit()
-            self._press_global_pos = None
             event.accept()
 
     def contextMenuEvent(self, event) -> None:
