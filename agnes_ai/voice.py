@@ -1,7 +1,8 @@
-﻿import queue
+﻿
 """Sistema de audio hÃ­brido: .wav nativos + Fish Audio opcional + edge-tts gratuito + micrÃ³fono."""
 
 from __future__ import annotations
+import queue
 
 import asyncio
 import os
