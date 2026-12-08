@@ -1,0 +1,218 @@
+"""Sistema de audio híbrido: .wav nativos + Fish Audio opcional + edge-tts gratuito + micrófono."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import tempfile
+from pathlib import Path
+
+import edge_tts
+import pygame
+import requests
+import speech_recognition as sr
+
+from .config_loader import SOUNDS_DIR
+
+
+DEFAULT_VOICE = os.getenv("AGNES_TTS_VOICE", "es-MX-MarinaNeural")
+DEFAULT_RATE = os.getenv("AGNES_TTS_RATE", "+6%")
+DEFAULT_PITCH = os.getenv("AGNES_TTS_PITCH", "+0Hz")
+DEFAULT_FISH_REF_ID = os.getenv("FISH_AUDIO_REFERENCE_ID", "6e5b608cc921421ca5b25e8a72d6f526")
+EDGE_FALLBACK_VOICES = ("es-MX-DaliaNeural", "es-CO-SalomeNeural")
+
+
+def _clean_text_for_tts(text: str, max_chars: int = 350) -> str:
+    """Limpia sintaxis Markdown y conserva signos de emoción para una lectura natural."""
+    cleaned = re.sub(r"```[\s\S]*?```", " Revisa el código en la ventana. ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        truncated = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
+        cleaned = truncated if truncated.endswith((".", "!", "?")) else truncated + "."
+    if not re.search(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ0-9]", cleaned):
+        return "Listo, revisa la pantalla."
+    return cleaned
+
+
+class AgnesVoice:
+    """Reproductor de .wav locales, Fish Audio opcional, edge-tts gratuito y micrófono."""
+
+    def __init__(
+        self,
+        voice: str = DEFAULT_VOICE,
+        rate: str = DEFAULT_RATE,
+        pitch: str = DEFAULT_PITCH,
+    ) -> None:
+        self.voice = voice
+        self.rate = rate
+        self.pitch = pitch
+        self.fish_api_key = os.getenv("FISH_AUDIO_API_KEY", "").strip()
+        self.fish_ref_id = DEFAULT_FISH_REF_ID
+        self.voice_mode = os.getenv("VOICE_MODE", "tts").strip().lower()
+        self.rvc_model_path = os.getenv("RVC_MODEL_PATH", "").strip()
+        self.sfx_muted = False
+        self._mixer_ready = False
+        self._init_mixer()
+        self._sfx_cache: dict[str, pygame.mixer.Sound] = {}
+
+    def set_sfx_muted(self, muted: bool) -> None:
+        """Silencia o reactiva los efectos .wav de interacciones físicas."""
+        self.sfx_muted = muted
+
+    def _init_mixer(self) -> None:
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=24000, size=-16, channels=2, buffer=512)
+            self._mixer_ready = True
+        except Exception:
+            self._mixer_ready = False
+
+    def play_wav(self, filename: str) -> None:
+        """Reproduce un archivo .wav nativo de Release/Sounds/Agnes/ sin bloquear."""
+        if not self._mixer_ready or self.sfx_muted:
+            return
+        path = SOUNDS_DIR / filename
+        if not path.exists():
+            return
+        try:
+            sound = self._sfx_cache.get(filename)
+            if sound is None:
+                sound = pygame.mixer.Sound(str(path))
+                self._sfx_cache[filename] = sound
+            sound.play()
+        except Exception:
+            pass
+
+    def _synthesize_fish_audio(self, text: str, out_path: Path) -> bool:
+        """Intenta sintetizar vía Fish Audio si hay FISH_AUDIO_API_KEY; cae a edge-tts si falla."""
+        if not self.fish_api_key:
+            return False
+        try:
+            resp = requests.post(
+                "https://api.fish.audio/v1/tts",
+                headers={
+                    "Authorization": f"Bearer {self.fish_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "text": text,
+                    "reference_id": self.fish_ref_id,
+                    "format": "mp3",
+                },
+                timeout=15,
+            )
+            if resp.status_code in (401, 402, 429) or resp.status_code >= 400:
+                return False
+            if not resp.content:
+                return False
+            out_path.write_bytes(resp.content)
+            return True
+        except Exception:
+            return False
+
+    async def _synthesize_with_edge(self, text: str, out_path: Path) -> None:
+        candidates = [self.voice, *(v for v in EDGE_FALLBACK_VOICES if v != self.voice)]
+        last_err: Exception | None = None
+        for voice_id in candidates:
+            try:
+                communicate = edge_tts.Communicate(
+                    text, voice_id, rate=self.rate, pitch=self.pitch
+                )
+                await communicate.save(str(out_path))
+                return
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err is not None:
+            raise last_err
+
+    def _apply_rvc_if_enabled(self, audio_path: Path) -> Path:
+        """Hook RVC: si VOICE_MODE=rvc y RVC_MODEL_PATH apunta a un .pth válido, convierte el timbre."""
+        if self.voice_mode != "rvc" or not self.rvc_model_path:
+            return audio_path
+        model_path = Path(self.rvc_model_path)
+        if not model_path.exists():
+            return audio_path
+        try:
+            from rvc_python.infer import RVCInference  # type: ignore
+
+            rvc_out = audio_path.with_name(f"rvc_{audio_path.name}")
+            infer = RVCInference(device="cpu")
+            infer.load_model(str(model_path))
+            infer.infer_file(str(audio_path), str(rvc_out))
+            return rvc_out if rvc_out.exists() else audio_path
+        except Exception:
+            return audio_path
+
+    def speak_blocking(self, text: str, reaction_wav: str | None = None) -> None:
+        """Sintetiza únicamente en español (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""
+        if reaction_wav:
+            self.play_wav(reaction_wav)
+
+        spoken_text = _clean_text_for_tts(text)
+        if not spoken_text or not self._mixer_ready:
+            return
+
+        tmp_file = Path(tempfile.gettempdir()) / f"agnes_tts_{os.getpid()}.mp3"
+        final_file = tmp_file
+        try:
+            if not self._synthesize_fish_audio(spoken_text, tmp_file):
+                asyncio.run(self._synthesize_with_edge(spoken_text, tmp_file))
+            final_file = self._apply_rvc_if_enabled(tmp_file)
+            pygame.mixer.music.load(str(final_file))
+            pygame.mixer.music.play()
+            while pygame.mixer.music.get_busy():
+                pygame.time.wait(50)
+            pygame.mixer.music.unload()
+        except Exception:
+            pass
+        finally:
+            for fpath in {tmp_file, final_file}:
+                if fpath.exists():
+                    try:
+                        fpath.unlink()
+                    except OSError:
+                        pass
+
+    def stop_speaking(self) -> None:
+        """Detiene la reproducción actual de voz."""
+        if self._mixer_ready:
+            try:
+                pygame.mixer.music.stop()
+            except Exception:
+                pass
+
+    def listen_once(self, language: str = "es-ES", timeout: int = 5, phrase_time_limit: int = 15) -> str:
+        """Escucha una frase del micrófono y la transcribe usando reconocimiento gratuito."""
+        recognizer = sr.Recognizer()
+        try:
+            with sr.Microphone() as source:
+                recognizer.adjust_for_ambient_noise(source, duration=0.4)
+                audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_time_limit)
+            return recognizer.recognize_google(audio, language=language)
+        except (OSError, AttributeError):
+            try:
+                import sounddevice as sd
+
+                sample_rate = 16000
+                duration = min(6, phrase_time_limit)
+                recording = sd.rec(
+                    int(duration * sample_rate),
+                    samplerate=sample_rate,
+                    channels=1,
+                    dtype="int16",
+                )
+                sd.wait()
+                audio = sr.AudioData(recording.tobytes(), sample_rate, 2)
+                return recognizer.recognize_google(audio, language=language)
+            except Exception as exc:
+                raise RuntimeError(
+                    "Micrófono no disponible en este equipo. Puedes seguir usando el chat por texto."
+                ) from exc

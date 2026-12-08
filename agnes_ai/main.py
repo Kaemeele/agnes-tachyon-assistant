@@ -1,0 +1,255 @@
+"""Orquestador principal de Agnes Tachyon AI con hilos QThread."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import threading
+
+from dotenv import load_dotenv
+from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+)
+
+from .brain import AgnesBrain
+from .config_loader import ROOT_DIR, load_agnes_config
+from .pet_window import AgnesPetWindow, PetState
+from .voice import AgnesVoice
+
+
+class BrainWorker(QObject):
+    """Ejecuta consultas a Gemini en un hilo separado para no congelar la UI."""
+
+    finished = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, brain: AgnesBrain, prompt: str) -> None:
+        super().__init__()
+        self.brain = brain
+        self.prompt = prompt
+
+    def run(self) -> None:
+        try:
+            reply = self.brain.ask(self.prompt)
+            self.finished.emit(reply)
+        except Exception as exc:
+            self.failed.emit(f"Error en el laboratorio: {exc}")
+
+
+class SpeechWorker(QObject):
+    """Sintetiza con edge-tts y reproduce con pygame en un hilo separado."""
+
+    finished = pyqtSignal()
+
+    def __init__(self, voice: AgnesVoice, text: str, reaction_wav: str | None = None) -> None:
+        super().__init__()
+        self.voice = voice
+        self.text = text
+        self.reaction_wav = reaction_wav
+
+    def run(self) -> None:
+        self.voice.speak_blocking(self.text, reaction_wav=self.reaction_wav)
+        self.finished.emit()
+
+
+class MicWorker(QObject):
+    """Captura voz del micrófono en segundo plano."""
+
+    recognized = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, voice: AgnesVoice) -> None:
+        super().__init__()
+        self.voice = voice
+
+    def run(self) -> None:
+        try:
+            text = self.voice.listen_once()
+            self.recognized.emit(text)
+        except Exception as exc:
+            self.failed.emit(f"No pude escucharte bien, conejillo de indias: {exc}")
+
+
+class AgnesAppController(QObject):
+    """Conecta la ventana PyQt6, el cerebro Gemini y el sistema de audio."""
+
+    confirmation_requested = pyqtSignal(str, str, object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.config = load_agnes_config()
+        self.voice = AgnesVoice()
+        self.window = AgnesPetWindow(self.config)
+        self._active_threads: list[QThread] = []
+        self._active_workers: list[QObject] = []
+
+        self.confirmation_requested.connect(
+            self.window.ask_confirmation, Qt.ConnectionType.QueuedConnection
+        )
+
+        try:
+            self.brain: AgnesBrain | None = AgnesBrain(confirm_callback=self._confirm_action)
+        except Exception as exc:
+            self.brain = None
+            self.window.chat_bar.set_response(str(exc))
+
+        self.window.play_sound_requested.connect(self.voice.play_wav)
+        self.window.chat_message_submitted.connect(self.handle_user_message)
+        self.window.mic_requested.connect(self.handle_mic_request)
+        self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
+
+    def _confirm_action(self, title: str, message: str) -> bool:
+        holder: dict = {"event": threading.Event(), "approved": False}
+        self.confirmation_requested.emit(title, message, holder)
+        holder["event"].wait()
+        return bool(holder["approved"])
+
+    def _run_in_thread(self, worker: QObject, on_cleanup=None) -> None:
+        thread = QThread()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def _cleanup() -> None:
+            if on_cleanup:
+                on_cleanup()
+            thread.quit()
+            thread.wait(1000)
+            if thread in self._active_threads:
+                self._active_threads.remove(thread)
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+
+        if hasattr(worker, "finished"):
+            worker.finished.connect(_cleanup)
+        if hasattr(worker, "failed"):
+            worker.failed.connect(_cleanup)
+        if hasattr(worker, "recognized"):
+            worker.recognized.connect(_cleanup)
+
+        self._active_threads.append(thread)
+        self._active_workers.append(worker)
+        thread.start()
+
+    def handle_user_message(self, prompt: str) -> None:
+        if self.brain is None:
+            self.window.chat_bar.set_response(
+                "Falta GEMINI_API_KEY en .env. Configúrala antes de iniciar el experimento."
+            )
+            return
+
+        for attached in re.findall(r"\[Archivo adjunto:\s*([^\]]+)\]", prompt):
+            self.brain.register_attached_file(attached)
+
+        self.voice.stop_speaking()
+        self.window.chat_bar.set_busy(True, "🧪 Analizando hipótesis...")
+        self.window.set_state(PetState.EMOTE, anim_name="emote4", play_sfx=False)
+
+        worker = BrainWorker(self.brain, prompt)
+        worker.finished.connect(self._on_brain_reply)
+        worker.failed.connect(self._on_brain_error)
+        self._run_in_thread(worker)
+
+    def _on_brain_reply(self, reply: str) -> None:
+        self.window.chat_bar.set_response(reply)
+        self.window.start_talking()
+
+        speech_worker = SpeechWorker(self.voice, reply, reaction_wav=None)
+        speech_worker.finished.connect(self.window.finish_talking)
+        self._run_in_thread(speech_worker)
+
+    def _on_brain_error(self, err: str) -> None:
+        self.window.chat_bar.set_response(err)
+        self.window.finish_talking()
+
+    def handle_mic_request(self) -> None:
+        self.voice.stop_speaking()
+        self.window.chat_bar.set_busy(True, "🎤 Escuchando... habla ahora.")
+        mic_worker = MicWorker(self.voice)
+        mic_worker.recognized.connect(self.handle_user_message)
+        mic_worker.failed.connect(self._on_brain_error)
+        self._run_in_thread(mic_worker)
+
+    def show(self) -> None:
+        self.window.show()
+
+
+def _save_openrouter_key_to_env(api_key: str) -> None:
+    env_path = ROOT_DIR / ".env"
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.strip().startswith("OPENROUTER_API_KEY="):
+            new_lines.append(f"OPENROUTER_API_KEY={api_key}")
+            updated = True
+        else:
+            new_lines.append(line)
+    if not updated:
+        new_lines.insert(0, f"OPENROUTER_API_KEY={api_key}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.environ["OPENROUTER_API_KEY"] = api_key
+
+
+def _prompt_api_key_if_missing() -> None:
+    """Si no hay ninguna API key configurada, pide OPENROUTER_API_KEY en un diálogo visual."""
+    load_dotenv(ROOT_DIR / ".env", override=True)
+    if any(
+        os.getenv(k, "").strip()
+        for k in ("OPENROUTER_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY")
+    ):
+        return
+
+    dlg = QDialog()
+    dlg.setWindowTitle("Configuración inicial - Agnes Tachyon AI")
+    dlg.setFixedWidth(440)
+    layout = QVBoxLayout(dlg)
+
+    info = QLabel(
+        'Para activar el cerebro de Agnes necesitas una API Key gratuita de OpenRouter.<br>'
+        'Consíguela en segundos aquí: '
+        '<a href="https://openrouter.ai/keys">https://openrouter.ai/keys</a>'
+    )
+    info.setOpenExternalLinks(True)
+    info.setWordWrap(True)
+
+    key_input = QLineEdit()
+    key_input.setPlaceholderText("Pega aquí tu OPENROUTER_API_KEY (sk-or-v1-...)")
+
+    btn_row = QHBoxLayout()
+    save_btn = QPushButton("Guardar e iniciar")
+    skip_btn = QPushButton("Omitir por ahora")
+    save_btn.clicked.connect(dlg.accept)
+    skip_btn.clicked.connect(dlg.reject)
+    btn_row.addStretch()
+    btn_row.addWidget(skip_btn)
+    btn_row.addWidget(save_btn)
+
+    layout.addWidget(info)
+    layout.addWidget(key_input)
+    layout.addLayout(btn_row)
+
+    if dlg.exec() == int(QDialog.DialogCode.Accepted):
+        entered = key_input.text().strip()
+        if entered:
+            _save_openrouter_key_to_env(entered)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    _prompt_api_key_if_missing()
+    controller = AgnesAppController()
+    controller.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

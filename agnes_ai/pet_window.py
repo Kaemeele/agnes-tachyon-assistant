@@ -1,0 +1,605 @@
+"""Ventana transparente PyQt6, máquina de estados finitos, física de escritorio y barra flotante."""
+
+from __future__ import annotations
+
+import os
+import random
+import time
+from enum import Enum
+
+from PyQt6.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QCursor, QGuiApplication, QIcon, QPainter, QPixmap
+from pathlib import Path
+from PyQt6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config_loader import RELEASE_DIR, SPRITES_DIR, AgnesConfig, SpriteSpec
+
+
+class PetState(str, Enum):
+    INTRO = "intro"
+    IDLE = "idle"
+    WALKING = "walking"
+    GRABBED = "grabbed"
+    PETTED = "petted"
+    SLEEPING = "sleeping"
+    TALKING = "talking"
+    EMOTE = "emote"
+
+
+class ChatBarWindow(QWidget):
+    """Barra flotante de chat y micrófono para interactuar con Agnes."""
+
+    message_submitted = pyqtSignal(str)
+    mic_requested = pyqtSignal()
+    sfx_toggled = pyqtSignal(bool)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAcceptDrops(True)
+        self.setFixedWidth(380)
+        self._attached_file: str | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        card = QWidget()
+        card.setObjectName("AgnesCard")
+        card.setStyleSheet(
+            """
+            #AgnesCard {
+                background-color: rgba(22, 24, 34, 238);
+                border: 1px solid rgba(116, 224, 178, 160);
+                border-radius: 14px;
+            }
+            QLabel {
+                color: #74E0B2;
+                font-weight: bold;
+                font-size: 12px;
+            }
+            QTextEdit {
+                background-color: rgba(14, 16, 24, 210);
+                color: #ECF2F8;
+                border: 1px solid rgba(255, 255, 255, 30);
+                border-radius: 8px;
+                padding: 6px;
+                font-size: 12px;
+            }
+            QLineEdit {
+                background-color: rgba(14, 16, 24, 230);
+                color: #FFFFFF;
+                border: 1px solid rgba(116, 224, 178, 120);
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 12px;
+            }
+            QPushButton {
+                background-color: #2B7A62;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-weight: bold;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: #36987A;
+            }
+            QPushButton:disabled {
+                background-color: #44495A;
+                color: #9AA0B4;
+            }
+            """
+        )
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(8)
+
+        header = QHBoxLayout()
+        self.title_label = QLabel("⚗️ Laboratorio de Agnes Tachyon")
+        self.sfx_btn = QPushButton("🔊")
+        self.sfx_btn.setCheckable(True)
+        self.sfx_btn.setFixedSize(28, 24)
+        self.sfx_btn.setToolTip("Silenciar efectos SFX")
+        self.sfx_btn.setStyleSheet(
+            "background-color: rgba(255,255,255,20); border-radius: 12px; padding: 0px;"
+        )
+        self.sfx_btn.toggled.connect(self._on_sfx_toggled)
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(24, 24)
+        close_btn.setStyleSheet(
+            "background-color: rgba(255,255,255,20); border-radius: 12px; padding: 0px;"
+        )
+        close_btn.clicked.connect(self.hide)
+        header.addWidget(self.title_label)
+        header.addStretch()
+        header.addWidget(self.sfx_btn)
+        header.addWidget(close_btn)
+
+        self.response_box = QTextEdit()
+        self.response_box.setReadOnly(True)
+        self.response_box.setFixedHeight(120)
+        self.response_box.setPlainText(
+            "¡Ah, mi conejillo de indias! ¿Qué experimento técnico o duda tienes hoy?"
+        )
+
+        self.attachment_row = QWidget()
+        attach_layout = QHBoxLayout(self.attachment_row)
+        attach_layout.setContentsMargins(4, 0, 4, 0)
+        attach_layout.setSpacing(6)
+        self.attachment_label = QLabel("")
+        self.attachment_label.setStyleSheet("color: #A8E6CF; font-size: 11px; font-weight: normal;")
+        clear_attach_btn = QPushButton("✕")
+        clear_attach_btn.setFixedSize(18, 18)
+        clear_attach_btn.setStyleSheet(
+            "background-color: rgba(255,255,255,25); border-radius: 9px; padding: 0px; font-size: 10px;"
+        )
+        clear_attach_btn.clicked.connect(self._clear_attachment)
+        attach_layout.addWidget(self.attachment_label, stretch=1)
+        attach_layout.addWidget(clear_attach_btn)
+        self.attachment_row.hide()
+
+        input_row = QHBoxLayout()
+        self.input_edit = QLineEdit()
+        self.input_edit.setPlaceholderText("Escribe o arrastra un archivo aquí...")
+        self.input_edit.returnPressed.connect(self._submit)
+
+        self.attach_btn = QPushButton("📎")
+        self.attach_btn.setToolTip("Adjuntar PDF, Office o archivo de código")
+        self.attach_btn.setFixedWidth(36)
+        self.attach_btn.clicked.connect(self._pick_file)
+
+        self.mic_btn = QPushButton("🎤")
+        self.mic_btn.setToolTip("Hablar por micrófono")
+        self.mic_btn.setFixedWidth(36)
+        self.mic_btn.clicked.connect(self.mic_requested.emit)
+
+        self.send_btn = QPushButton("Enviar")
+        self.send_btn.clicked.connect(self._submit)
+
+        input_row.addWidget(self.input_edit, stretch=1)
+        input_row.addWidget(self.attach_btn)
+        input_row.addWidget(self.mic_btn)
+        input_row.addWidget(self.send_btn)
+
+        layout.addLayout(header)
+        layout.addWidget(self.response_box)
+        layout.addWidget(self.attachment_row)
+        layout.addLayout(input_row)
+        outer.addWidget(card)
+
+    def _set_attachment(self, file_path: str) -> None:
+        self._attached_file = file_path
+        self.attachment_label.setText(f"📄 Adjunto: {Path(file_path).name}")
+        self.attachment_row.show()
+
+    def _clear_attachment(self) -> None:
+        self._attached_file = None
+        self.attachment_label.setText("")
+        self.attachment_row.hide()
+
+    def _pick_file(self) -> None:
+        file_filter = (
+            "Documentos y Código (*.pdf *.docx *.xlsx *.csv *.py *.java *.kt *.ts *.tsx "
+            "*.js *.jsx *.sql *.html *.css *.json *.xml *.yaml *.yml *.md *.txt *.sh *.bat);;"
+            "Todos los archivos (*.*)"
+        )
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Seleccionar archivo para Agnes", "", file_filter
+        )
+        if path:
+            self._set_attachment(path)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                self._set_attachment(url.toLocalFile())
+                event.acceptProposedAction()
+                return
+
+    def _on_sfx_toggled(self, muted: bool) -> None:
+        self.sfx_btn.setText("🔇" if muted else "🔊")
+        self.sfx_toggled.emit(muted)
+
+    def _submit(self) -> None:
+        text = self.input_edit.text().strip()
+        if not text and not self._attached_file:
+            return
+        if self._attached_file:
+            prompt_body = text or "Lee y analiza este archivo adjunto."
+            full_msg = f"[Archivo adjunto: {self._attached_file}]\n{prompt_body}"
+            self._clear_attachment()
+        else:
+            full_msg = text
+        self.input_edit.clear()
+        self.message_submitted.emit(full_msg)
+
+    def set_busy(self, busy: bool, status_text: str | None = None) -> None:
+        self.input_edit.setEnabled(not busy)
+        self.send_btn.setEnabled(not busy)
+        self.mic_btn.setEnabled(not busy)
+        self.attach_btn.setEnabled(not busy)
+        if status_text:
+            self.response_box.setPlainText(status_text)
+
+    def set_response(self, text: str) -> None:
+        self.response_box.setPlainText(text)
+        self.set_busy(False)
+
+
+class AgnesPetWindow(QWidget):
+    """Desktop Pet transparente con física básica y animación por spritesheets."""
+
+    play_sound_requested = pyqtSignal(str)
+    chat_message_submitted = pyqtSignal(str)
+    mic_requested = pyqtSignal()
+
+    def __init__(self, config: AgnesConfig) -> None:
+        super().__init__()
+        self.cfg = config
+        self.scale_factor = float(os.getenv("AGNES_SCALE", "1.0"))
+        self.sprite_w = int(self.cfg.frame_width * self.scale_factor)
+        self.sprite_h = int(self.cfg.frame_height * self.scale_factor)
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setFixedSize(self.sprite_w, self.sprite_h)
+
+        ico_path = RELEASE_DIR / "ico.ico"
+        if ico_path.exists():
+            self.setWindowIcon(QIcon(str(ico_path)))
+
+        self.chat_bar = ChatBarWindow()
+        self.chat_bar.message_submitted.connect(self.chat_message_submitted.emit)
+        self.chat_bar.mic_requested.connect(self.mic_requested.emit)
+
+        self._frames: dict[str, list[QPixmap]] = {}
+        # Carga perezosa: solo intro e idle al inicio para ahorrar RAM y arranque instantáneo
+        self._get_frames("intro")
+        self._get_frames("idle")
+
+        self.state = PetState.INTRO
+        self.active_anim = "intro"
+        self.frame_idx = 0
+
+        # Física y movimiento
+        self.vy = 0.0
+        self.gravity = 0.85
+        self.walk_dir = 1
+        self.walk_target_x: int | None = None
+        self.dragging = False
+        self.drag_offset = QPoint()
+
+        # Tiempos de inactividad / caricias
+        now = time.monotonic()
+        self.last_interaction_ts = now
+        self.next_random_action_ts = now + random.randint(
+            self.cfg.min_action_interval_sec, self.cfg.max_action_interval_sec
+        )
+        self._last_hover_pos: QPoint | None = None
+        self._hover_start_ts: float | None = None
+        self._hover_accum = 0.0
+        self._last_pat_ts = 0.0
+
+        self._place_on_floor()
+
+        interval_ms = max(1, round(1000 / max(1, self.cfg.fps)))
+        self.anim_timer = QTimer(self)
+        self.anim_timer.timeout.connect(self._on_tick)
+        self.anim_timer.start(interval_ms)
+
+        self.play_sound_requested.emit("intro.wav")
+
+    def _slice_spritesheet(self, spec: SpriteSpec) -> list[QPixmap]:
+        path = SPRITES_DIR / spec.filename
+        sheet = QPixmap(str(path))
+        if sheet.isNull():
+            return []
+        frames: list[QPixmap] = []
+        fw, fh, cols = self.cfg.frame_width, self.cfg.frame_height, self.cfg.columns
+        for i in range(spec.frame_count):
+            col = i % cols
+            row = i // cols
+            x = col * fw
+            y = row * fh
+            if x + fw > sheet.width() or y + fh > sheet.height():
+                break
+            crop = sheet.copy(QRect(x, y, fw, fh))
+            if self.scale_factor != 1.0:
+                crop = crop.scaled(
+                    self.sprite_w,
+                    self.sprite_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            frames.append(crop)
+        return frames
+
+    def _get_frames(self, anim_name: str) -> list[QPixmap]:
+        """Carga perezosa por animación para evitar decodificar los ~1500 frames al iniciar."""
+        if anim_name not in self._frames:
+            spec = self.cfg.sprites.get(anim_name)
+            self._frames[anim_name] = self._slice_spritesheet(spec) if spec else []
+        return self._frames[anim_name]
+
+    def _current_pixmap(self) -> QPixmap | None:
+        frames = self._get_frames(self.active_anim)
+        if not frames:
+            return None
+        return frames[min(self.frame_idx, len(frames) - 1)]
+
+    def _screen_bounds(self) -> QRect:
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        return screen.availableGeometry()
+
+    def _place_on_floor(self) -> None:
+        bounds = self._screen_bounds()
+        x = bounds.right() - self.sprite_w - 60
+        y = bounds.bottom() - self.sprite_h + 1
+        self.move(x, y)
+
+    def set_state(self, new_state: PetState, anim_name: str | None = None, play_sfx: bool = True) -> None:
+        self.state = new_state
+        if anim_name is None:
+            anim_map = {
+                PetState.INTRO: "intro",
+                PetState.IDLE: "idle",
+                PetState.WALKING: "walkR" if self.walk_dir >= 0 else "walkL",
+                PetState.GRABBED: "grab",
+                PetState.PETTED: "pat",
+                PetState.SLEEPING: "sleep",
+                PetState.TALKING: "emote1",
+                PetState.EMOTE: random.choice(["emote1", "emote2", "emote3", "emote4"]),
+            }
+            anim_name = anim_map[new_state]
+
+        self.active_anim = anim_name
+        self.frame_idx = 0
+        if play_sfx:
+            spec = self.cfg.sprites.get(anim_name)
+            if spec and spec.sound_name:
+                if anim_name in {"walkL", "walkR"} and not self.cfg.allow_footstep_sounds:
+                    return
+                self.play_sound_requested.emit(spec.sound_name)
+
+    def start_talking(self) -> None:
+        self.last_interaction_ts = time.monotonic()
+        self.set_state(PetState.TALKING, anim_name="emote1", play_sfx=False)
+
+    def finish_talking(self) -> None:
+        if self.state == PetState.TALKING:
+            self.set_state(PetState.IDLE, play_sfx=False)
+
+    def _apply_physics_and_bounds(self) -> None:
+        bounds = self._screen_bounds()
+        floor_y = bounds.bottom() - self.sprite_h + 1
+        x, y = self.x(), self.y()
+
+        if not self.dragging:
+            if y < floor_y:
+                self.vy += self.gravity
+                y = min(floor_y, int(y + self.vy))
+                if y >= floor_y:
+                    self.vy = 0.0
+            else:
+                y = floor_y
+                self.vy = 0.0
+
+        if self.state == PetState.WALKING and not self.dragging:
+            step = 2 * self.walk_dir
+            x += step
+            if x <= bounds.left():
+                x = bounds.left()
+                self.walk_dir = 1
+                self.set_state(PetState.WALKING, "walkR", play_sfx=False)
+            elif x + self.sprite_w >= bounds.right():
+                x = bounds.right() - self.sprite_w
+                self.walk_dir = -1
+                self.set_state(PetState.WALKING, "walkL", play_sfx=False)
+            elif self.walk_target_x is not None and (
+                (self.walk_dir > 0 and x >= self.walk_target_x)
+                or (self.walk_dir < 0 and x <= self.walk_target_x)
+            ):
+                self.walk_target_x = None
+                self.set_state(PetState.IDLE, play_sfx=False)
+
+        x = max(bounds.left(), min(x, bounds.right() - self.sprite_w))
+        y = max(bounds.top(), min(y, floor_y))
+        self.move(x, y)
+
+        if self.chat_bar.isVisible():
+            self._position_chat_bar()
+
+    def _position_chat_bar(self) -> None:
+        bounds = self._screen_bounds()
+        bar_w = self.chat_bar.width()
+        bar_h = self.chat_bar.height() or 210
+        x = self.x() + (self.sprite_w - bar_w) // 2
+        x = max(bounds.left() + 8, min(x, bounds.right() - bar_w - 8))
+        y = self.y() - bar_h - 8
+        if y < bounds.top() + 8:
+            y = min(bounds.bottom() - bar_h - 8, self.y() + self.sprite_h + 8)
+        self.chat_bar.move(x, y)
+
+    def toggle_chat_bar(self) -> None:
+        if self.chat_bar.isVisible():
+            self.chat_bar.hide()
+        else:
+            self._position_chat_bar()
+            self.chat_bar.show()
+            self.chat_bar.raise_()
+            self.chat_bar.input_edit.setFocus()
+
+    def ask_confirmation(self, title: str, message: str, holder: dict) -> None:
+        """Muestra un cuadro de confirmación en el hilo principal de Qt."""
+        try:
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Icon.Question)
+            msg.setWindowTitle(title)
+            msg.setText(message)
+            msg.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            msg.setDefaultButton(QMessageBox.StandardButton.No)
+            msg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            msg.show()
+            msg.raise_()
+            msg.activateWindow()
+            answer = msg.exec()
+            holder["approved"] = answer == int(QMessageBox.StandardButton.Yes)
+        except Exception as exc:
+            print(f"[ask_confirmation error] {exc}", flush=True)
+            holder["approved"] = False
+        finally:
+            holder["event"].set()
+
+    def _on_tick(self) -> None:
+        frames = self._get_frames(self.active_anim)
+        spec = self.cfg.sprites.get(self.active_anim)
+        if frames and spec:
+            self.frame_idx += 1
+            if self.frame_idx >= len(frames):
+                if spec.loop:
+                    self.frame_idx = 0
+                else:
+                    self.set_state(PetState.IDLE, play_sfx=False)
+
+        self._apply_physics_and_bounds()
+
+        now = time.monotonic()
+        if self.state == PetState.IDLE:
+            if now - self.last_interaction_ts >= self.cfg.sleep_time_sec:
+                self.set_state(PetState.SLEEPING)
+            elif self.cfg.allow_random_actions and now >= self.next_random_action_ts:
+                self.next_random_action_ts = now + random.randint(
+                    self.cfg.min_action_interval_sec, self.cfg.max_action_interval_sec
+                )
+                if random.random() < 0.65:
+                    self.walk_dir = random.choice([-1, 1])
+                    dist = random.randint(60, max(60, self.cfg.random_move_distance))
+                    self.walk_target_x = self.x() + dist * self.walk_dir
+                    self.set_state(PetState.WALKING)
+                else:
+                    self.set_state(PetState.EMOTE)
+
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        pix = self._current_pixmap()
+        if pix is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(0, 0, pix)
+
+    def _is_opaque_at(self, local_pos: QPoint) -> bool:
+        pix = self._current_pixmap()
+        if pix is None or not pix.rect().contains(local_pos):
+            return False
+        return pix.toImage().pixelColor(local_pos).alpha() >= 20
+
+    def mousePressEvent(self, event) -> None:
+        local_pos = event.position().toPoint()
+        if not self._is_opaque_at(local_pos):
+            event.ignore()
+            return
+        self.last_interaction_ts = time.monotonic()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.dragging = True
+            self.drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.set_state(PetState.GRABBED)
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.toggle_chat_bar()
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._is_opaque_at(event.position().toPoint()):
+            self.toggle_chat_bar()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.globalPosition().toPoint()
+        if self.dragging:
+            self.move(pos - self.drag_offset)
+            event.accept()
+            return
+
+        # Caricia solo si hay movimiento sostenido >= 400ms sobre la cabeza (y < 140 escalado) y cooldown de 4s
+        local_pos = event.position().toPoint()
+        head_limit_y = int(140 * self.scale_factor)
+        if (
+            self.state in {PetState.IDLE, PetState.SLEEPING, PetState.WALKING}
+            and local_pos.y() < head_limit_y
+            and self._is_opaque_at(local_pos)
+        ):
+            now = time.monotonic()
+            if self._hover_start_ts is None:
+                self._hover_start_ts = now
+                self._hover_accum = 0.0
+            elif self._last_hover_pos is not None:
+                self._hover_accum += (pos - self._last_hover_pos).manhattanLength()
+                if (
+                    (now - self._hover_start_ts) >= 0.4
+                    and self._hover_accum > 100
+                    and (now - self._last_pat_ts) > 4.0
+                ):
+                    self._hover_accum = 0.0
+                    self._hover_start_ts = None
+                    self._last_pat_ts = now
+                    self.last_interaction_ts = now
+                    self.set_state(PetState.PETTED)
+            self._last_hover_pos = pos
+        else:
+            self._hover_start_ts = None
+            self._hover_accum = 0.0
+            self._last_hover_pos = None
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.dragging:
+            self.dragging = False
+            self.vy = 0.0
+            self.set_state(PetState.IDLE, play_sfx=False)
+            event.accept()
+
+    def contextMenuEvent(self, event) -> None:
+        # El clic derecho abre la barra flotante; Shift+Clic derecho muestra menú rápido de salida.
+        if QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            menu = QMenu(self)
+            chat_act = QAction("Abrir / Cerrar Chat", self)
+            chat_act.triggered.connect(self.toggle_chat_bar)
+            quit_act = QAction("Salir de Agnes AI", self)
+            quit_act.triggered.connect(QGuiApplication.quit)
+            menu.addAction(chat_act)
+            menu.addAction(quit_act)
+            menu.exec(QCursor.pos())

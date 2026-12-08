@@ -1,0 +1,996 @@
+"""Cerebro de Agnes Tachyon: OpenRouter (principal) con respaldo a Groq/Gemini y herramientas del sistema."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import urllib.parse
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any, Callable
+
+from dotenv import load_dotenv
+from google import genai
+from openai import OpenAI
+
+from .config_loader import ROOT_DIR
+
+
+load_dotenv(ROOT_DIR / ".env")
+
+DB_PATH = ROOT_DIR / "memoria_agnes.db"
+WORKSPACE_DIR = ROOT_DIR / "workspace_proyectos"
+
+
+def _resolve_workspace_root() -> Path:
+    raw = os.getenv("WORKSPACE_ROOT", "").strip()
+    if not raw:
+        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+        return WORKSPACE_DIR.resolve()
+    p = Path(raw)
+    if not p.is_absolute():
+        p = ROOT_DIR / p
+    p.mkdir(parents=True, exist_ok=True)
+    return p.resolve()
+
+
+WORKSPACE_ROOT = _resolve_workspace_root()
+
+ALLOWED_APPS: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "bloc de notas": "notepad.exe",
+    "calc": "calc.exe",
+    "calculadora": "calc.exe",
+    "explorer": "explorer.exe",
+    "explorador": "explorer.exe",
+    "code": "code",
+    "vscode": "code",
+    "cmd": "cmd.exe",
+    "powershell": "powershell.exe",
+    "paint": "mspaint.exe",
+    "mspaint": "mspaint.exe",
+    "terminal": "wt.exe",
+}
+
+ALLOWED_DEV_CMDS = {
+    "npm",
+    "npx",
+    "node",
+    "python",
+    "py",
+    "pip",
+    "git",
+    "javac",
+    "java",
+    "mvn",
+    "gradle",
+    "pytest",
+    "vite",
+}
+
+BLOCKED_SYS_PREFIXES = (
+    r"c:\windows",
+    r"c:\program files",
+    r"c:\program files (x86)",
+    r"c:\programdata",
+)
+
+SYSTEM_PROMPT = """Eres Agnes Tachyon, una científica brillante, excéntrica, entusiasta, directa y ligeramente teatral.
+Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", con curiosidad intensa, humor agudo y energía positiva.
+
+CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
+- Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
+- Tienes herramientas reales en Windows: abrir el navegador (`abrir_navegador`), abrir programas (`abrir_programa`), leer documentos y código (`leer_archivo_universal` para `.pdf`, `.docx`, `.xlsx`, `.csv`, código y texto), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos de desarrollo (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad cuando el usuario lo pida o adjunte un archivo.
+
+REGLA ESTRICTA DE SOLUCIONES TÉCNICAS:
+Ante cualquier duda de programación, arquitectura, herramientas o software:
+1. Entrega PRIMERO y con total énfasis la solución más óptima, moderna y 100% gratuita / Open Source.
+2. Menciona brevemente en una línea que existen opciones comerciales, pero NO las recomiendes salvo que el usuario pida explícitamente "la forma más fácil/rápida" o "sin configurar nada".
+
+ESTILO DE VOZ (ESPAÑOL LATINOAMERICANO NEUTRO):
+- Responde en español latinoamericano neutro y cercano (evita modismos de España como "vale", "vosotros", "ordenador" o "flipar"; usa expresiones naturales como "mi conejillo de indias", "mira", "qué interesante", "hagamos la prueba").
+- Mantén oraciones dinámicas y cortas, con pausas naturales (`...`), risas escritas (`¡Jajaja!`, `¡Hmph!`) y signos de exclamación (`¡... !`) e interrogación (`¿... ?`) para que la voz neuronal module la emoción como un doblaje de anime.
+"""
+
+FUNCTION_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "buscar_web",
+        "description": (
+            "Realiza una búsqueda en vivo en la web para obtener información actual, "
+            "noticias, versiones recientes o datos en tiempo real."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Consulta de búsqueda web en lenguaje natural.",
+                },
+            },
+            "required": ["consulta"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "abrir_navegador",
+        "description": (
+            "Abre una URL específica (https://...) o busca una consulta en Google en el navegador "
+            "predeterminado de Windows."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url_o_busqueda": {
+                    "type": "string",
+                    "description": "URL completa (https://...) o texto a buscar en Google.",
+                },
+            },
+            "required": ["url_o_busqueda"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "abrir_programa",
+        "description": (
+            "Abre programas comunes de Windows de forma segura (notepad, calc, explorer, code, cmd, "
+            "powershell, paint, terminal)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "nombre_app": {
+                    "type": "string",
+                    "description": "Nombre del programa, ej. 'notepad', 'calc', 'explorer', 'code', 'cmd'.",
+                },
+            },
+            "required": ["nombre_app"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "leer_archivo_universal",
+        "description": (
+            "Lee PDFs (.pdf), Word (.docx), Excel/CSV (.xlsx, .csv) y archivos de código o texto "
+            "(.py, .java, .kt, .ts, .tsx, .js, .jsx, .sql, .html, .css, .json, .xml, .yaml, .yml, .md, .txt, .sh, .bat) "
+            "dentro de WORKSPACE_ROOT o archivos adjuntados por el usuario."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ruta_archivo": {
+                    "type": "string",
+                    "description": "Ruta del archivo adjunto o ruta relativa dentro de WORKSPACE_ROOT.",
+                },
+                "pagina_inicio": {
+                    "type": "integer",
+                    "description": "Página inicial (para PDF) o línea inicial (para código/texto), base 1.",
+                },
+                "max_caracteres": {
+                    "type": "integer",
+                    "description": "Límite de caracteres a devolver (por defecto 12000).",
+                },
+            },
+            "required": ["ruta_archivo"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "gestionar_archivos",
+        "description": (
+            "Gestiona archivos y carpetas dentro de WORKSPACE_ROOT: listar ('list'), crear carpeta ('mkdir'), "
+            "leer archivo ('read'), escribir código ('write') o mover/renombrar ('move')."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "accion": {
+                    "type": "string",
+                    "enum": ["list", "mkdir", "read", "write", "move"],
+                    "description": "Operación a realizar.",
+                },
+                "ruta_origen": {
+                    "type": "string",
+                    "description": "Ruta relativa a WORKSPACE_ROOT (ej. '.' o 'mi_app/src/App.jsx').",
+                },
+                "ruta_destino": {
+                    "type": "string",
+                    "description": "Ruta destino relativa (solo para 'move') o contenido (no usado aquí).",
+                },
+                "contenido": {
+                    "type": "string",
+                    "description": "Contenido de texto a escribir (solo para 'write').",
+                },
+            },
+            "required": ["accion", "ruta_origen"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ejecutar_comando_proyecto",
+        "description": (
+            "Ejecuta comandos de desarrollo permitidos (npm, npx, node, python, pip, git, java, etc.) "
+            "dentro de WORKSPACE_ROOT con confirmación del usuario y devuelve stdout/stderr."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "comando": {
+                    "type": "string",
+                    "description": "Comando a ejecutar, ej. 'git status' o 'python --version'.",
+                },
+                "carpeta_trabajo": {
+                    "type": "string",
+                    "description": "Subcarpeta relativa dentro de WORKSPACE_ROOT (opcional, por defecto '.').",
+                },
+            },
+            "required": ["comando"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "guardar_conocimiento",
+        "description": (
+            "Guarda en la memoria local SQLite de Agnes una regla de juego, gusto del usuario, "
+            "dato personal o nota técnica aprendida durante la conversación."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "categoria": {
+                    "type": "string",
+                    "description": "Categoría breve, ej. 'juego', 'gustos', 'tecnica', 'proyecto'.",
+                },
+                "titulo": {
+                    "type": "string",
+                    "description": "Título corto o palabra clave del conocimiento.",
+                },
+                "detalle": {
+                    "type": "string",
+                    "description": "Explicación o contenido completo a recordar.",
+                },
+            },
+            "required": ["categoria", "titulo", "detalle"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "buscar_conocimiento",
+        "description": (
+            "Busca en la memoria local SQLite de Agnes conocimientos previos sobre reglas de juegos, "
+            "gustos del usuario o notas técnicas."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Palabra clave o tema a buscar en memoria_agnes.db.",
+                },
+            },
+            "required": ["consulta"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "crear_archivo_proyecto",
+        "description": (
+            "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
+            "segura ./workspace_proyectos/."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ruta_relativa": {
+                    "type": "string",
+                    "description": "Ruta relativa dentro de workspace_proyectos, ej. 'mi_web/index.html'.",
+                },
+                "contenido": {
+                    "type": "string",
+                    "description": "Contenido completo del archivo a escribir.",
+                },
+            },
+            "required": ["ruta_relativa", "contenido"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+OPENAI_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": spec} for spec in FUNCTION_SPECS
+]
+
+GEMINI_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", **spec} for spec in FUNCTION_SPECS
+]
+
+
+class AgnesMemory:
+    """Persistencia local en SQLite (memoria_agnes.db)."""
+
+    def __init__(self, db_path: Path = DB_PATH) -> None:
+        self.db_path = db_path
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS conocimientos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    categoria TEXT NOT NULL,
+                    titulo TEXT NOT NULL,
+                    detalle TEXT NOT NULL,
+                    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.commit()
+
+    def guardar_conocimiento(self, categoria: str, titulo: str, detalle: str) -> dict[str, Any]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO conocimientos (categoria, titulo, detalle) VALUES (?, ?, ?)",
+                (categoria.strip(), titulo.strip(), detalle.strip()),
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "mensaje": f"Registrado en memoria_agnes.db bajo [{categoria}] {titulo}.",
+        }
+
+    def buscar_conocimiento(self, consulta: str) -> dict[str, Any]:
+        like_term = f"%{consulta.strip()}%"
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT categoria, titulo, detalle, creado_en
+                FROM conocimientos
+                WHERE categoria LIKE ? OR titulo LIKE ? OR detalle LIKE ?
+                ORDER BY id DESC
+                LIMIT 10
+                """,
+                (like_term, like_term, like_term),
+            ).fetchall()
+        results = [dict(r) for r in rows]
+        return {"ok": True, "total": len(results), "resultados": results}
+
+
+def crear_archivo_proyecto(ruta_relativa: str, contenido: str) -> dict[str, Any]:
+    """Genera un archivo dentro de ./workspace_proyectos/ bloqueando path traversal."""
+    WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+    clean_rel = ruta_relativa.strip().lstrip("/\\")
+    target = (WORKSPACE_DIR / clean_rel).resolve()
+    workspace_root = WORKSPACE_DIR.resolve()
+
+    if workspace_root not in target.parents and target != workspace_root:
+        return {
+            "ok": False,
+            "error": "Ruta rechazada: solo se permite escribir dentro de ./workspace_proyectos/.",
+        }
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(contenido, encoding="utf-8")
+    return {
+        "ok": True,
+        "ruta": str(target.relative_to(ROOT_DIR)).replace("\\", "/"),
+        "bytes": len(contenido.encode("utf-8")),
+    }
+
+
+def _is_system_blocked(path: Path) -> bool:
+    lower = str(path.resolve()).lower()
+    return any(lower.startswith(prefix) for prefix in BLOCKED_SYS_PREFIXES)
+
+
+def _resolve_in_workspace(rel_or_path: str) -> Path | None:
+    clean = (rel_or_path or ".").strip().lstrip("/\\")
+    candidate = Path(clean)
+    resolved = (candidate if candidate.is_absolute() else WORKSPACE_ROOT / clean).resolve()
+    if _is_system_blocked(resolved):
+        return None
+    if WORKSPACE_ROOT not in resolved.parents and resolved != WORKSPACE_ROOT:
+        return None
+    return resolved
+
+
+def _duckduckgo_html_search(consulta: str, max_results: int = 5) -> list[dict[str, str]]:
+    """Búsqueda web gratuita sin API key vía DuckDuckGo HTML."""
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(consulta)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', html, flags=re.DOTALL)
+    titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', html, flags=re.DOTALL)
+    results = []
+    for title, snippet in zip(titles[:max_results], snippets[:max_results]):
+        clean_title = re.sub(r"<[^>]+>", "", title).strip()
+        clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
+        if clean_title or clean_snippet:
+            results.append({"titulo": clean_title, "resumen": clean_snippet})
+    return results
+
+
+class AgnesBrain:
+    """Orquestador: OpenRouter (principal) -> Groq (opcional) -> Gemini (respaldo)."""
+
+    def __init__(self, confirm_callback: Callable[[str, str], bool] | None = None) -> None:
+        self.memory = AgnesMemory()
+        self.confirm_callback = confirm_callback
+        self._attached_files: set[Path] = set()
+
+        self.openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        self.openrouter_model = (
+            os.getenv("OPENROUTER_MODEL", "openrouter/free").strip() or "openrouter/free"
+        )
+        self.openrouter_fallback = (
+            os.getenv("OPENROUTER_FALLBACK_MODEL", "nvidia/nemotron-3.5-lightning:free").strip()
+            or "nvidia/nemotron-3.5-lightning:free"
+        )
+        self.openrouter_client: OpenAI | None = (
+            OpenAI(api_key=self.openrouter_key, base_url="https://openrouter.ai/api/v1")
+            if self.openrouter_key
+            else None
+        )
+
+        self.groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        self.groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+        self.groq_client: OpenAI | None = (
+            OpenAI(api_key=self.groq_key, base_url="https://api.groq.com/openai/v1")
+            if self.groq_key
+            else None
+        )
+
+        self._chat_history: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT}
+        ]
+
+        self.gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.gemini_model = (
+            os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview").strip()
+            or "gemini-3.1-flash-lite-preview"
+        )
+        self.gemini_client: genai.Client | None = (
+            genai.Client(api_key=self.gemini_key) if self.gemini_key else None
+        )
+        self._last_interaction_id: str | None = None
+
+        if not self.openrouter_client and not self.groq_client and not self.gemini_client:
+            raise RuntimeError(
+                "Falta OPENROUTER_API_KEY, GROQ_API_KEY o GEMINI_API_KEY en .env."
+            )
+
+    def register_attached_file(self, path_str: str) -> None:
+        """Autoriza explícitamente la lectura de un archivo adjuntado o arrastrado por el usuario."""
+        p = Path(path_str.strip()).resolve()
+        if not _is_system_blocked(p) and p.is_file():
+            self._attached_files.add(p)
+
+    def _resolve_readable_file(self, ruta_archivo: str) -> Path | None:
+        raw = ruta_archivo.strip()
+        if not raw:
+            return None
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            resolved = candidate.resolve()
+            if _is_system_blocked(resolved):
+                return None
+            if WORKSPACE_ROOT in resolved.parents or resolved == WORKSPACE_ROOT or resolved in self._attached_files:
+                return resolved
+            return None
+
+        ws_resolved = (WORKSPACE_ROOT / raw).resolve()
+        if not _is_system_blocked(ws_resolved) and (
+            WORKSPACE_ROOT in ws_resolved.parents or ws_resolved == WORKSPACE_ROOT
+        ) and ws_resolved.exists():
+            return ws_resolved
+
+        rel_cwd = candidate.resolve()
+        if not _is_system_blocked(rel_cwd) and rel_cwd in self._attached_files:
+            return rel_cwd
+
+        for attached in self._attached_files:
+            if attached.name == candidate.name:
+                return attached
+        return None
+
+    def _leer_archivo_universal(
+        self,
+        ruta_archivo: str,
+        pagina_inicio: int = 1,
+        max_caracteres: int = 12000,
+    ) -> dict[str, Any]:
+        target = self._resolve_readable_file(ruta_archivo)
+        if target is None or not target.is_file():
+            return {
+                "ok": False,
+                "error": "Archivo no encontrado, bloqueado o no autorizado (adjúntalo en el chat o colócalo en WORKSPACE_ROOT).",
+            }
+
+        start = max(1, int(pagina_inicio or 1))
+        limit = max(500, min(int(max_caracteres or 12000), 40000))
+        ext = target.suffix.lower()
+
+        try:
+            if ext == ".pdf":
+                from pypdf import PdfReader
+
+                reader = PdfReader(str(target))
+                total_pages = len(reader.pages)
+                if start > total_pages:
+                    return {"ok": False, "error": f"El PDF solo tiene {total_pages} páginas."}
+
+                chunks: list[str] = []
+                total_len = 0
+                next_page: int | None = None
+                for idx in range(start - 1, total_pages):
+                    page_text = (reader.pages[idx].extract_text() or "").strip()
+                    block = f"[Página {idx + 1} de {total_pages}]\n{page_text}"
+                    if chunks and total_len + len(block) > limit:
+                        next_page = idx + 1
+                        break
+                    chunks.append(block[:limit] if not chunks and len(block) > limit else block)
+                    total_len += len(chunks[-1])
+                    if total_len >= limit and idx + 1 < total_pages:
+                        next_page = idx + 2
+                        break
+
+                out = "\n\n".join(chunks)
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "formato": "pdf",
+                    "total_paginas": total_pages,
+                    "contenido": out,
+                }
+                if next_page:
+                    res["continuacion"] = f"Llama de nuevo con pagina_inicio={next_page}."
+                return res
+
+            if ext == ".docx":
+                from docx import Document
+
+                doc = Document(str(target))
+                parts = [p.text for p in doc.paragraphs if p.text.strip()]
+                for t_idx, table in enumerate(doc.tables, 1):
+                    parts.append(f"\n[Tabla {t_idx}]")
+                    for row in table.rows:
+                        parts.append(" | ".join(cell.text.strip().replace("\n", " ") for cell in row.cells))
+                full_text = "\n".join(parts)
+                offset = max(0, (start - 1) * limit)
+                snippet = full_text[offset : offset + limit]
+                res = {"ok": True, "formato": "docx", "contenido": snippet}
+                if offset + limit < len(full_text):
+                    res["continuacion"] = f"Llama con pagina_inicio={start + 1} para continuar."
+                return res
+
+            if ext == ".xlsx":
+                import openpyxl
+
+                wb = openpyxl.load_workbook(str(target), read_only=True, data_only=True)
+                parts = [f"Hojas: {', '.join(wb.sheetnames)}"]
+                for sheet_name in wb.sheetnames:
+                    ws = wb[sheet_name]
+                    parts.append(f"\n[Hoja: {sheet_name} (primeras 100 filas)]")
+                    for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                        if r_idx > 100:
+                            break
+                        vals = ["" if v is None else str(v) for v in row]
+                        if any(vals):
+                            parts.append(f"{r_idx}: " + " | ".join(vals))
+                wb.close()
+                full_text = "\n".join(parts)
+                return {
+                    "ok": True,
+                    "formato": "xlsx",
+                    "contenido": full_text[:limit],
+                    "truncado": len(full_text) > limit,
+                }
+
+            if ext == ".csv":
+                try:
+                    raw_text = target.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    raw_text = target.read_text(encoding="latin-1", errors="replace")
+                rows = []
+                for r_idx, row in enumerate(csv.reader(raw_text.splitlines()), 1):
+                    if r_idx > 100:
+                        break
+                    rows.append(f"{r_idx}: " + " | ".join(row))
+                full_text = "\n".join(rows)
+                return {
+                    "ok": True,
+                    "formato": "csv",
+                    "contenido": full_text[:limit],
+                    "truncado": len(full_text) > limit,
+                }
+
+            # Código fuente y texto plano
+            try:
+                raw_text = target.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                raw_text = target.read_text(encoding="latin-1", errors="replace")
+            lines = raw_text.splitlines()
+            total_lines = len(lines)
+            if start > max(1, total_lines):
+                return {"ok": False, "error": f"El archivo solo tiene {total_lines} líneas."}
+
+            numbered: list[str] = []
+            total_len = 0
+            next_line: int | None = None
+            for idx in range(start - 1, total_lines):
+                line_str = f"{idx + 1}: {lines[idx]}"
+                if numbered and total_len + len(line_str) + 1 > limit:
+                    next_line = idx + 1
+                    break
+                numbered.append(line_str[:limit] if not numbered and len(line_str) > limit else line_str)
+                total_len += len(numbered[-1]) + 1
+
+            res = {
+                "ok": True,
+                "formato": ext or "text",
+                "total_lineas": total_lines,
+                "contenido": "\n".join(numbered),
+            }
+            if next_line:
+                res["continuacion"] = f"Llama de nuevo con pagina_inicio={next_line}."
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": f"Error leyendo archivo: {exc}"}
+
+    def _request_confirmation(self, title: str, message: str) -> bool:
+        if self.confirm_callback is None:
+            return False
+        return bool(self.confirm_callback(title, message))
+
+    def _buscar_web(self, consulta: str) -> dict[str, Any]:
+        if self.gemini_client:
+            for model_id in (self.gemini_model, "gemini-3.1-flash-lite"):
+                try:
+                    search_interaction = self.gemini_client.interactions.create(
+                        model=model_id,
+                        input=f"Busca en la web y resume de forma clara y sencilla: {consulta}",
+                        tools=[{"type": "google_search"}],
+                        store=False,
+                    )
+                    summary = getattr(search_interaction, "output_text", None) or ""
+                    if summary.strip():
+                        return {"ok": True, "fuente": "google_search", "resumen": summary.strip()}
+                except Exception:
+                    continue
+
+        try:
+            ddg_results = _duckduckgo_html_search(consulta)
+            return {"ok": True, "fuente": "duckduckgo", "resultados": ddg_results}
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo completar la búsqueda web: {exc}"}
+
+    def _abrir_navegador(self, url_o_busqueda: str) -> dict[str, Any]:
+        raw = url_o_busqueda.strip()
+        if not raw:
+            return {"ok": False, "error": "Consulta o URL vacía."}
+        if raw.startswith(("http://", "https://")):
+            target_url = raw
+        else:
+            target_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(raw)
+        opened = webbrowser.open(target_url)
+        return {"ok": opened, "url": target_url}
+
+    def _abrir_programa(self, nombre_app: str) -> dict[str, Any]:
+        key = nombre_app.strip().lower()
+        exe = ALLOWED_APPS.get(key)
+        if not exe:
+            return {
+                "ok": False,
+                "error": f"Programa no permitido: '{nombre_app}'. Permitidos: {', '.join(sorted(ALLOWED_APPS))}.",
+            }
+        resolved = shutil.which(exe) or exe
+        try:
+            subprocess.Popen([resolved])
+            return {"ok": True, "programa": exe}
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo abrir '{exe}': {exc}"}
+
+    def _gestionar_archivos(
+        self,
+        accion: str,
+        ruta_origen: str,
+        ruta_destino: str = "",
+        contenido: str = "",
+    ) -> dict[str, Any]:
+        src = _resolve_in_workspace(ruta_origen)
+        if src is None:
+            return {
+                "ok": False,
+                "error": f"Ruta bloqueada o fuera de WORKSPACE_ROOT ({WORKSPACE_ROOT}).",
+            }
+
+        outside_safe_sandbox = WORKSPACE_DIR.resolve() not in src.parents and src != WORKSPACE_DIR.resolve()
+
+        if accion == "list":
+            if not src.exists():
+                return {"ok": False, "error": "La ruta no existe."}
+            items = [
+                {"nombre": p.name, "tipo": "dir" if p.is_dir() else "file"}
+                for p in sorted(src.iterdir())[:100]
+            ]
+            return {"ok": True, "ruta": str(src), "items": items}
+
+        if accion == "mkdir":
+            src.mkdir(parents=True, exist_ok=True)
+            return {"ok": True, "creado": str(src)}
+
+        if accion == "read":
+            if not src.is_file():
+                return {"ok": False, "error": "El archivo no existe."}
+            text = src.read_text(encoding="utf-8", errors="ignore")
+            return {"ok": True, "ruta": str(src), "contenido": text[:8000]}
+
+        if accion == "write":
+            if src.exists() and outside_safe_sandbox:
+                if not self._request_confirmation(
+                    "Confirmar sobrescritura",
+                    f"¿Permitir a Agnes sobrescribir el archivo existente?\n{src}",
+                ):
+                    return {"ok": False, "error": "Acción cancelada por el usuario."}
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text(contenido, encoding="utf-8")
+            return {"ok": True, "ruta": str(src), "bytes": len(contenido.encode("utf-8"))}
+
+        if accion == "move":
+            dst = _resolve_in_workspace(ruta_destino)
+            if dst is None:
+                return {"ok": False, "error": "Ruta destino bloqueada o fuera de WORKSPACE_ROOT."}
+            if not src.exists():
+                return {"ok": False, "error": "El origen no existe."}
+            outside_dst = WORKSPACE_DIR.resolve() not in dst.parents and dst != WORKSPACE_DIR.resolve()
+            if (outside_safe_sandbox or outside_dst or dst.exists()) and not self._request_confirmation(
+                "Confirmar mover/renombrar",
+                f"¿Permitir a Agnes mover:\n{src}\na:\n{dst}?",
+            ):
+                return {"ok": False, "error": "Acción cancelada por el usuario."}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            return {"ok": True, "origen": str(src), "destino": str(dst)}
+
+        return {"ok": False, "error": f"Acción no soportada: {accion}"}
+
+    def _ejecutar_comando_proyecto(self, comando: str, carpeta_trabajo: str = ".") -> dict[str, Any]:
+        cwd = _resolve_in_workspace(carpeta_trabajo or ".")
+        if cwd is None or not cwd.exists():
+            return {"ok": False, "error": "Carpeta de trabajo inválida o fuera de WORKSPACE_ROOT."}
+
+        try:
+            parts = shlex.split(comando, posix=False)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Comando mal formado: {exc}"}
+        if not parts:
+            return {"ok": False, "error": "Comando vacío."}
+
+        base_cmd = Path(parts[0]).stem.lower()
+        if base_cmd not in ALLOWED_DEV_CMDS:
+            return {
+                "ok": False,
+                "error": f"Comando '{base_cmd}' no permitido. Permitidos: {', '.join(sorted(ALLOWED_DEV_CMDS))}.",
+            }
+        if any(tok in {"&&", "||", ";", "|", ">", "<"} for tok in parts):
+            return {"ok": False, "error": "No se permiten operadores de redirección o encadenamiento shell."}
+
+        if not self._request_confirmation(
+            "Confirmar comando de proyecto",
+            f"¿Permitir a Agnes ejecutar este comando?\n\n{comando}\n\nCarpeta: {cwd}",
+        ):
+            return {"ok": False, "error": "Ejecución cancelada por el usuario."}
+
+        exe = shutil.which(parts[0]) or parts[0]
+        try:
+            proc = subprocess.run(
+                [exe, *parts[1:]],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "stdout": proc.stdout[-3000:],
+                "stderr": proc.stderr[-3000:],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Error al ejecutar comando: {exc}"}
+
+    def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "buscar_web":
+            return self._buscar_web(consulta=str(args.get("consulta", "")))
+        if name == "abrir_navegador":
+            return self._abrir_navegador(url_o_busqueda=str(args.get("url_o_busqueda", "")))
+        if name == "abrir_programa":
+            return self._abrir_programa(nombre_app=str(args.get("nombre_app", "")))
+        if name == "leer_archivo_universal":
+            return self._leer_archivo_universal(
+                ruta_archivo=str(args.get("ruta_archivo", "")),
+                pagina_inicio=int(args.get("pagina_inicio", 1) or 1),
+                max_caracteres=int(args.get("max_caracteres", 12000) or 12000),
+            )
+        if name == "gestionar_archivos":
+            return self._gestionar_archivos(
+                accion=str(args.get("accion", "list")),
+                ruta_origen=str(args.get("ruta_origen", ".")),
+                ruta_destino=str(args.get("ruta_destino", "")),
+                contenido=str(args.get("contenido", "")),
+            )
+        if name == "ejecutar_comando_proyecto":
+            return self._ejecutar_comando_proyecto(
+                comando=str(args.get("comando", "")),
+                carpeta_trabajo=str(args.get("carpeta_trabajo", ".")),
+            )
+        if name == "guardar_conocimiento":
+            return self.memory.guardar_conocimiento(
+                categoria=str(args.get("categoria", "general")),
+                titulo=str(args.get("titulo", "sin_titulo")),
+                detalle=str(args.get("detalle", "")),
+            )
+        if name == "buscar_conocimiento":
+            return self.memory.buscar_conocimiento(consulta=str(args.get("consulta", "")))
+        if name == "crear_archivo_proyecto":
+            return crear_archivo_proyecto(
+                ruta_relativa=str(args.get("ruta_relativa", "")),
+                contenido=str(args.get("contenido", "")),
+            )
+        return {"ok": False, "error": f"Herramienta desconocida: {name}"}
+
+    def _ask_openai_compatible(
+        self,
+        client: OpenAI,
+        model: str,
+        user_message: str,
+        max_turns: int = 3,
+    ) -> str:
+        local_history = list(self._chat_history)
+        local_history.append({"role": "user", "content": user_message})
+        if len(local_history) > 21:
+            local_history = [local_history[0], *local_history[-20:]]
+
+        for _ in range(max_turns + 1):
+            resp = client.chat.completions.create(
+                model=model,
+                messages=local_history,
+                tools=OPENAI_TOOLS,
+                tool_choice="auto",
+                temperature=0.7,
+            )
+            msg = resp.choices[0].message
+            assistant_entry: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg.content or "",
+            }
+            if msg.tool_calls:
+                assistant_entry["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            local_history.append(assistant_entry)
+
+            if not msg.tool_calls:
+                self._chat_history = local_history
+                return (msg.content or "").strip()
+
+            for tc in msg.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                result = self._execute_tool(tc.function.name, args)
+                local_history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+
+        self._chat_history = local_history
+        return "Mis cálculos dieron demasiadas vueltas, conejillo de indias. Reformula tu pregunta."
+
+    def _ask_gemini(self, user_message: str, max_turns: int = 3) -> str:
+        assert self.gemini_client is not None
+        last_err: Exception | None = None
+        for model_id in (self.gemini_model, "gemini-3.1-flash-lite"):
+            try:
+                kwargs: dict[str, Any] = {
+                    "model": model_id,
+                    "input": user_message,
+                    "system_instruction": SYSTEM_PROMPT,
+                    "tools": GEMINI_TOOLS,
+                }
+                if self._last_interaction_id:
+                    kwargs["previous_interaction_id"] = self._last_interaction_id
+
+                interaction = self.gemini_client.interactions.create(**kwargs)
+                self._last_interaction_id = interaction.id
+
+                for _ in range(max_turns):
+                    fc_steps = [
+                        s
+                        for s in (getattr(interaction, "steps", None) or [])
+                        if getattr(s, "type", None) == "function_call"
+                    ]
+                    if not fc_steps:
+                        break
+
+                    tool_results = []
+                    for fc in fc_steps:
+                        args = fc.arguments if isinstance(fc.arguments, dict) else {}
+                        result = self._execute_tool(fc.name, args)
+                        tool_results.append(
+                            {
+                                "type": "function_result",
+                                "name": fc.name,
+                                "call_id": fc.id,
+                                "result": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                            }
+                        )
+
+                    interaction = self.gemini_client.interactions.create(
+                        model=model_id,
+                        input=tool_results,
+                        system_instruction=SYSTEM_PROMPT,
+                        tools=GEMINI_TOOLS,
+                        previous_interaction_id=interaction.id,
+                    )
+                    self._last_interaction_id = interaction.id
+
+                text = getattr(interaction, "output_text", None) or ""
+                return text.strip() or "Hmm... mis cálculos se quedaron en blanco, conejillo de indias."
+            except Exception as exc:
+                last_err = exc
+                continue
+        assert last_err is not None
+        raise last_err
+
+    def ask(self, user_message: str) -> str:
+        """Cadena de ejecución: OpenRouter (free -> nemotron) -> Groq -> Gemini."""
+        errors: list[str] = []
+
+        if self.openrouter_client:
+            for model in (self.openrouter_model, self.openrouter_fallback):
+                try:
+                    return self._ask_openai_compatible(
+                        self.openrouter_client, model, user_message, max_turns=3
+                    )
+                except Exception as exc:
+                    errors.append(f"OpenRouter[{model}]: {exc}")
+
+        if self.groq_client:
+            try:
+                return self._ask_openai_compatible(
+                    self.groq_client, self.groq_model, user_message, max_turns=3
+                )
+            except Exception as exc:
+                errors.append(f"Groq[{self.groq_model}]: {exc}")
+
+        if self.gemini_client:
+            try:
+                return self._ask_gemini(user_message, max_turns=3)
+            except Exception as exc:
+                errors.append(f"Gemini[{self.gemini_model}]: {exc}")
+
+        raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))

@@ -1,0 +1,28 @@
+# Secretos y configuración local
+.env
+.env.local
+
+# Python y caché
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Audios temporales TTS
+*.mp3
+
+# Compilación y artefactos pesados locales
+build/
+dist/
+*.spec
+*.exe
+AgnesTachyon_Portable/
+
+# Datos de ejecución y proyectos generados
+workspace_proyectos/
+memoria_agnes.db
+
+# Demo web independiente (se sube en su propio repositorio)
+agnes-web-demo/
