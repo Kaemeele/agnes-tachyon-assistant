@@ -375,6 +375,14 @@ def _acquire_single_instance_mutex() -> bool:
 
 
 def main() -> int:
+    # Bajo pythonw.exe sys.stdout/stderr pueden ser None; redirigir a log para no perder errores
+    if sys.stdout is None or sys.stderr is None:
+        log_fh = open(ROOT_DIR / "agnes_app.log", "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_fh
+        if sys.stderr is None:
+            sys.stderr = log_fh
+
     if not _acquire_single_instance_mutex():
         print("[AgnesAI] Ya hay una instancia activa ejecutándose.", flush=True)
         return 0
