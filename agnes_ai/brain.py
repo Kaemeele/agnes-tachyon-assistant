@@ -1559,9 +1559,61 @@ class AgnesBrain:
         return search_url, None, None
 
     @staticmethod
+    def _bring_chrome_to_front() -> None:
+        """Intenta traer al frente una ventana visible de Chrome/YouTube en Windows."""
+        if os.name != "nt":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            found_hwnds: list[int] = []
+
+            @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def _enum_cb(hwnd: int, _: int) -> bool:
+                if user32.IsWindowVisible(hwnd):
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                        title = buf.value
+                        if "YouTube" in title or "Google Chrome" in title:
+                            found_hwnds.append(hwnd)
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+            if found_hwnds:
+                hwnd = found_hwnds[0]
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    @staticmethod
     def _open_url_windows(url: str) -> bool:
-        """Abre una URL en la sesión gráfica interactiva del usuario en Windows."""
+        """Abre una URL directamente en Chrome (con autoplay) o navegador predeterminado en Windows."""
         if os.name == "nt":
+            chrome_candidates = [
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                os.path.join(os.getenv("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+                shutil.which("chrome"),
+            ]
+            for chrome_exe in chrome_candidates:
+                if chrome_exe and os.path.isfile(chrome_exe):
+                    try:
+                        subprocess.Popen(
+                            [
+                                chrome_exe,
+                                "--new-window",
+                                "--autoplay-policy=no-user-gesture-required",
+                                url,
+                            ],
+                            creationflags=0,
+                            close_fds=True,
+                        )
+                        AgnesBrain._bring_chrome_to_front()
+                        return True
+                    except Exception:
+                        continue
             try:
                 subprocess.Popen(["explorer.exe", url])
                 return True
