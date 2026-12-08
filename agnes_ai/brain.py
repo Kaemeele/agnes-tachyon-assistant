@@ -957,22 +957,71 @@ class AgnesBrain:
         return bool(cb(title, message))
 
     def capture_screen_bytes(self) -> tuple[bytes, int, int]:
-        """Captura la pantalla principal en JPEG (máx. 1280px ancho) ocultando el pet 150ms."""
-        import mss
-        from PIL import Image
+        """Captura la pantalla con respaldo triple (mss -> ImageGrab -> PowerShell CopyFromScreen)."""
+        import tempfile
+        from PIL import Image, ImageGrab
 
         if self.hide_pet_callback:
             self.hide_pet_callback(True)
             time.sleep(0.15)
 
+        img: Image.Image | None = None
         try:
-            with mss.mss() as sct:
-                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                raw = sct.grab(monitor)
-                img = Image.frombytes("RGB", raw.size, raw.rgb)
+            # 1. Intento principal con mss
+            try:
+                import mss
+
+                with mss.mss() as sct:
+                    monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                    raw = sct.grab(monitor)
+                    img = Image.frombytes("RGB", raw.size, raw.rgb)
+            except Exception:
+                img = None
+
+            # 2. Respaldo con PIL.ImageGrab
+            if img is None:
+                try:
+                    img = ImageGrab.grab(all_screens=True).convert("RGB")
+                except Exception:
+                    img = None
+
+            # 3. Tercer respaldo vía PowerShell (System.Drawing.Graphics.CopyFromScreen)
+            if img is None:
+                tmp_png = Path(tempfile.gettempdir()) / f"agnes_cap_{os.getpid()}.png"
+                try:
+                    ps_script = (
+                        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+                        "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+                        "$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); "
+                        "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+                        "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); "
+                        f"$bmp.Save('{str(tmp_png)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+                        "$g.Dispose(); $bmp.Dispose()"
+                    )
+                    res = subprocess.run(
+                        ["powershell", "-NoProfile", "-Command", ps_script],
+                        capture_output=True,
+                        timeout=8,
+                    )
+                    if res.returncode == 0 and tmp_png.exists():
+                        with Image.open(tmp_png) as loaded:
+                            img = loaded.convert("RGB")
+                except Exception:
+                    img = None
+                finally:
+                    if tmp_png.exists():
+                        try:
+                            tmp_png.unlink()
+                        except OSError:
+                            pass
         finally:
             if self.hide_pet_callback:
                 self.hide_pet_callback(False)
+
+        if img is None:
+            raise RuntimeError(
+                "La pantalla del PC está bloqueada (Win + L) o hay un cuadro de seguridad UAC activo en este momento."
+            )
 
         if img.width > 1280:
             new_h = int(img.height * (1280 / img.width))
@@ -1035,7 +1084,16 @@ class AgnesBrain:
         return self.rag.search(consulta)
 
     def _build_system_prompt(self, user_message: str = "") -> str:
-        now_str = datetime.now().strftime("%A %d/%m/%Y %H:%M:%S")
+        dias = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
+        meses = (
+            "enero", "febrero", "marzo", "abril", "mayo", "junio",
+            "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+        )
+        now = datetime.now()
+        now_str = (
+            f"{dias[now.weekday()]} {now.day:02d} de {meses[now.month - 1]} "
+            f"de {now.year}, {now:%H:%M:%S}"
+        )
         prompt = f"{SYSTEM_PROMPT}\nCONTEXTO TEMPORAL ACTUAL:\n- Fecha y hora del sistema: {now_str}\n"
         if user_message and self._is_complex_technical_query(user_message):
             lessons = self.memory.buscar_lecciones(user_message, limit=3)
