@@ -201,34 +201,6 @@ class AgnesAppController(QObject):
             )
         )
         self._inactivity_timer.start()
-        if self.brain is not None:
-            threading.Thread(
-                target=self._warmup_tier1_model, daemon=True, name="AgnesTier1Warmup"
-            ).start()
-
-    def _warmup_tier1_model(self) -> None:
-        """Precalienta el modelo de Nivel 1 en el nodo Ollama activo."""
-        if self.brain is None:
-            return
-        try:
-            import json
-            import urllib.request
-
-            decision = self.brain.router.resolve_route("hola", es_voz=True)
-            if decision and decision.provider.startswith("ollama_") and decision.base_url:
-                payload = json.dumps(
-                    {"model": decision.model, "prompt": "", "keep_alive": "30m"}
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    f"{decision.base_url.rstrip('/')}/api/generate",
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=2.5):
-                    pass
-        except Exception:
-            pass
 
         self.voice_transcript_received.connect(
             self.handle_user_message, Qt.ConnectionType.QueuedConnection
@@ -270,6 +242,35 @@ class AgnesAppController(QObject):
                 lambda: self._trigger_pomodoro_reminder(pomodoro_min)
             )
             self.pomodoro_timer.start(pomodoro_min * 60 * 1000)
+
+        if self.brain is not None:
+            threading.Thread(
+                target=self._warmup_tier1_model, daemon=True, name="AgnesTier1Warmup"
+            ).start()
+
+    def _warmup_tier1_model(self) -> None:
+        """Precalienta el modelo de Nivel 1 en el nodo Ollama activo."""
+        if self.brain is None:
+            return
+        try:
+            import json
+            import urllib.request
+
+            decision = self.brain.router.resolve_route("hola", es_voz=True)
+            if decision and decision.provider.startswith("ollama_") and decision.base_url:
+                payload = json.dumps(
+                    {"model": decision.model, "prompt": "", "keep_alive": "30m"}
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{decision.base_url.rstrip('/')}/api/generate",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.5):
+                    pass
+        except Exception:
+            pass
 
     def _set_pet_hidden(self, hidden: bool) -> None:
         ev = threading.Event()

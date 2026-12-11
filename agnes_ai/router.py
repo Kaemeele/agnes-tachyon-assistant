@@ -8,10 +8,8 @@ import os
 from typing import Any, Callable
 import urllib.request
 
-import httpx
 from openai import OpenAI
 
-_OLLAMA_TIMEOUT = httpx.Timeout(15.0, connect=2.0)
 
 
 @dataclass(frozen=True)
@@ -156,7 +154,7 @@ class ModelRouter:
                 is_code=is_code,
                 num_predict=num_predict,
                 num_ctx=num_ctx,
-                client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
+                client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama", timeout=15.0, max_retries=0),
             )
 
         local_models = self.probe_ollama(self.local_url, timeout=0.3)
@@ -172,7 +170,7 @@ class ModelRouter:
                 is_code=is_code,
                 num_predict=num_predict,
                 num_ctx=num_ctx,
-                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
+                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama", timeout=15.0, max_retries=0),
             )
 
         if self.oci_enabled:
@@ -185,7 +183,7 @@ class ModelRouter:
                     tier=tier,
                     is_code=is_code,
                     num_predict=num_predict,
-                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key, timeout=_OLLAMA_TIMEOUT, max_retries=0),
+                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key, timeout=15.0, max_retries=0),
                 )
             if self.oci_config_file and self.oci_compartment_id and self.oci_model_id:
                 return RouteDecision(
