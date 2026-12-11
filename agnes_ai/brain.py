@@ -2151,10 +2151,35 @@ class AgnesBrain:
                 draft: str | None = None
                 actor_provider = ""
                 is_technical = self._is_complex_technical_query(user_message)
-                route_decision: RouteDecision | None = self.router.resolve_route(
-                    user_message, es_voz=es_voz
-                )
-                self._last_route = route_decision
+                route_decision: RouteDecision | None = None
+                is_news = self._needs_direct_web_search(user_message) or ModelRouter.is_news_query(user_message)
+                if not is_technical and is_news and self.router.gemini_web_grounding_enabled:
+                    if on_chat_notice:
+                        on_chat_notice(ModelRouter.NOTICE_WEB)
+                    if on_voice_notice:
+                        on_voice_notice(ModelRouter.NOTICE_WEB)
+                    grounded_reply = self.router.ask_gemini_web_grounding(
+                        self._build_system_prompt(user_message),
+                        user_message,
+                    )
+                    if grounded_reply:
+                        self._last_route = RouteDecision(
+                            provider="gemini_search",
+                            node_name="gemini-search",
+                            base_url="google-genai",
+                            model=self.router.gemini_news_model,
+                            tier="web",
+                            is_code=False,
+                            num_predict=450,
+                        )
+                        draft = grounded_reply
+                        actor_provider = "gemini_search"
+
+                if draft is None:
+                    route_decision = self.router.resolve_route(
+                        user_message, es_voz=es_voz
+                    )
+                    self._last_route = route_decision
                 if route_decision is not None:
                     ModelRouter.emit_tier_notices(
                         route_decision,

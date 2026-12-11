@@ -20,7 +20,7 @@ class RouteDecision:
     node_name: str
     base_url: str
     model: str
-    tier: int
+    tier: int | str
     is_code: bool
     num_predict: int
     num_ctx: int | None = None
@@ -57,6 +57,11 @@ class ModelRouter:
         self.oci_model_id = os.getenv("OCI_MODEL_ID", "").strip()
         self.oci_config_file = os.getenv("OCI_CONFIG_FILE", "").strip()
         self.oci_compartment_id = os.getenv("OCI_COMPARTMENT_ID", "").strip()
+        self.gemini_news_model = os.getenv("GEMINI_NEWS_MODEL", "gemini-2.5-flash").strip()
+        self.gemini_web_grounding_enabled = (
+            os.getenv("ENABLE_GEMINI_WEB_GROUNDING", "true").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
 
     @staticmethod
     def probe_ollama(base_url: str, timeout: float) -> set[str]:
@@ -242,7 +247,7 @@ class ModelRouter:
         on_voice_notice: Callable[[str], None] | None = None,
         emit_done: bool = False,
     ) -> None:
-        if decision.tier < 2:
+        if not isinstance(decision.tier, int) or decision.tier < 2:
             return
         if not emit_done:
             if on_chat_notice:
@@ -251,3 +256,30 @@ class ModelRouter:
                 on_voice_notice(ModelRouter.NOTICE_THINKING)
         elif decision.is_code and len(reply) > 350 and on_voice_notice:
             on_voice_notice(ModelRouter.NOTICE_CODE_DONE)
+
+    def ask_gemini_web_grounding(self, system_prompt: str, user_message: str) -> str | None:
+        """Consulta rápida de noticias usando Gemini Flash con Google Search Grounding (timeout 10s)."""
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not self.gemini_web_grounding_enabled or not api_key or api_key == "tu_api_key_aqui":
+            return None
+        try:
+            from google import genai
+            from google.genai import types as genai_types
+
+            client = genai.Client(
+                api_key=api_key,
+                http_options=genai_types.HttpOptions(timeout=10_000),
+            )
+            resp = client.models.generate_content(
+                model=self.gemini_news_model,
+                contents=user_message,
+                config=genai_types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    tools=[{"google_search": {}}],
+                    temperature=0.4,
+                ),
+            )
+            text = (getattr(resp, "text", None) or "").strip()
+            return text or None
+        except Exception:
+            return None
