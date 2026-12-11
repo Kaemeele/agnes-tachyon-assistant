@@ -109,6 +109,9 @@ class AgnesVoice:
             target=self._tts_worker_loop, daemon=True, name="AgnesTTSQueue"
         )
         self._tts_worker.start()
+        threading.Thread(
+            target=self._preload_kokoro, daemon=True, name="AgnesKokoroPreload"
+        ).start()
         self._mixer_ready = False
         self._init_mixer()
         self._sfx_cache: dict[str, pygame.mixer.Sound] = {}
@@ -385,6 +388,17 @@ class AgnesVoice:
             except queue.Empty:
                 break
 
+    def _preload_kokoro(self) -> None:
+        """Precarga kokoro-onnx en segundo plano al arrancar."""
+        try:
+            from kokoro_onnx import Kokoro  # type: ignore
+            model_path = os.getenv("KOKORO_MODEL_PATH", "kokoro-v1.0.onnx")
+            voices_path = os.getenv("KOKORO_VOICES_PATH", "voices-v1.0.bin")
+            if Path(model_path).exists() and Path(voices_path).exists():
+                self._kokoro_instance = Kokoro(model_path, voices_path)
+        except Exception:
+            pass
+
     def _synthesize_kokoro_wav(self, text: str) -> Path | None:
         """Sintetiza audio local con kokoro-onnx (ef_dora) si el modelo está disponible."""
         try:
@@ -433,7 +447,7 @@ class AgnesVoice:
                         "text": ref_text,
                     }
                 ]
-            resp = requests.post(fish_url, json=payload, timeout=1.5)
+            resp = requests.post(fish_url, json=payload, timeout=0.35)
             if resp.status_code != 200 or not resp.content:
                 return None
             fd, tmp_name = tempfile.mkstemp(prefix="agnes_fish_", suffix=".wav")

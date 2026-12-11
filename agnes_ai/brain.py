@@ -1812,6 +1812,7 @@ class AgnesBrain:
         on_chunk: Callable[[str], None] | None = None,
         on_sentence: Callable[[str], None] | None = None,
         extra_body: dict[str, Any] | None = None,
+        force_no_tools: bool = False,
     ) -> str:
         local_history = list(self._chat_history)
         local_history[0] = {"role": "system", "content": self._build_system_prompt(user_message)}
@@ -1819,7 +1820,7 @@ class AgnesBrain:
         if len(local_history) > 9:
             local_history = [local_history[0], *local_history[-8:]]
 
-        if not self._needs_tools(user_message):
+        if force_no_tools or not self._needs_tools(user_message):
             kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": local_history,
@@ -2048,6 +2049,20 @@ class AgnesBrain:
 
         return None
 
+    @staticmethod
+    def _is_trivial_tier1_chat(text: str) -> bool:
+        words = text.strip().split()
+        if len(words) > 5:
+            return False
+        low = text.lower()
+        action_cues = (
+            "abrir", "abre", "ejecutar", "ejecuta", "jugar", "juega",
+            "buscar", "busca", "crear", "crea", "archivo", "comando",
+            "pantalla", "youtube", "reproducir", "reproduce", "git",
+            "blender", "capturar", "captura", "leer", "lee", "pon ",
+        )
+        return not any(cue in low for cue in action_cues)
+
     def ask(
         self,
         user_message: str,
@@ -2055,6 +2070,7 @@ class AgnesBrain:
         es_voz: bool = False,
         on_chat_notice: Callable[[str], None] | None = None,
         on_voice_notice: Callable[[str], None] | None = None,
+        on_sentence: Callable[[str], None] | None = None,
     ) -> str:
         """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
         fast_reply = self._try_fast_path(user_message)
@@ -2098,12 +2114,15 @@ class AgnesBrain:
                                 extra_body = {"options": ollama_opts}
                                 if route_decision.provider == "ollama_local":
                                     extra_body["keep_alive"] = "30s"
+                            fast_tier1 = route_decision.tier == 1 and self._is_trivial_tier1_chat(user_message)
                             draft = self._ask_openai_compatible(
                                 route_decision.client,
                                 route_decision.model,
                                 user_message,
                                 max_turns=3,
+                                on_sentence=on_sentence if fast_tier1 else None,
                                 extra_body=extra_body,
+                                force_no_tools=fast_tier1,
                             )
                             actor_provider = route_decision.provider
                     except Exception as exc:
