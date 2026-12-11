@@ -35,16 +35,27 @@ class BrainWorker(QObject):
 
     finished = pyqtSignal(str)
     failed = pyqtSignal(str)
+    tier_changed = pyqtSignal(int)
+    notice = pyqtSignal(str)
 
-    def __init__(self, brain: AgnesBrain, prompt: str) -> None:
+    def __init__(self, brain: AgnesBrain, prompt: str, voice: AgnesVoice | None = None) -> None:
         super().__init__()
         self.brain = brain
         self.prompt = prompt
+        self.voice = voice
 
     def run(self) -> None:
         try:
-            reply = self.brain.ask(self.prompt)
-            self.finished.emit(reply)
+            from .router import ModelRouter
+
+            tier, _ = ModelRouter.classify_tier(self.prompt)
+            self.tier_changed.emit(tier)
+            reply = self.brain.ask(
+                self.prompt,
+                on_chat_notice=self.notice.emit,
+                on_voice_notice=self.voice.enqueue_sentence if self.voice else None,
+            )
+            self.finished.emit(reply or "...")
         except Exception as exc:
             self.failed.emit(f"Error en el laboratorio: {exc}")
 
@@ -138,6 +149,7 @@ class AgnesAppController(QObject):
     observer_event_received = pyqtSignal(str, str)
     voice_transcript_received = pyqtSignal(str)
     mic_state_changed = pyqtSignal(bool)
+    _worker_done = pyqtSignal(object, object, object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -146,6 +158,7 @@ class AgnesAppController(QObject):
         self.window = AgnesPetWindow(self.config)
         self._active_threads: list[QThread] = []
         self._active_workers: list[QObject] = []
+        self._worker_done.connect(self._cleanup_worker, Qt.ConnectionType.QueuedConnection)
 
         self.action_observer = ActionObserver(on_event=self._emit_observer_event)
         self.observer_event_received.connect(
@@ -285,26 +298,30 @@ class AgnesAppController(QObject):
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
 
-        def _cleanup() -> None:
-            if on_cleanup:
-                on_cleanup()
-            thread.quit()
-            thread.wait(1000)
-            if thread in self._active_threads:
-                self._active_threads.remove(thread)
-            if worker in self._active_workers:
-                self._active_workers.remove(worker)
+        def _notify(*_args) -> None:
+            self._worker_done.emit(thread, worker, on_cleanup)
 
-        if hasattr(worker, "finished"):
-            worker.finished.connect(_cleanup)
-        if hasattr(worker, "failed"):
-            worker.failed.connect(_cleanup)
-        if hasattr(worker, "recognized"):
-            worker.recognized.connect(_cleanup)
+        for sig_name in ("finished", "failed", "recognized"):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None:
+                sig.connect(_notify, Qt.ConnectionType.DirectConnection)
 
         self._active_threads.append(thread)
         self._active_workers.append(worker)
         thread.start()
+
+    def _cleanup_worker(self, thread: QThread, worker: QObject, on_cleanup) -> None:
+        if worker not in self._active_workers:
+            return
+        if on_cleanup:
+            on_cleanup()
+        thread.quit()
+        thread.wait(2000)
+        if thread in self._active_threads:
+            self._active_threads.remove(thread)
+        self._active_workers.remove(worker)
+        worker.deleteLater()
+        thread.deleteLater()
 
     def handle_user_message(self, prompt: str) -> None:
         if self.brain is None:
@@ -320,9 +337,11 @@ class AgnesAppController(QObject):
         self.window.chat_bar.set_busy(True, "🧪 Analizando hipótesis...")
         self.window.set_state(PetState.EMOTE, anim_name="emote4", play_sfx=False)
 
-        worker = BrainWorker(self.brain, prompt)
+        worker = BrainWorker(self.brain, prompt, voice=self.voice)
         worker.finished.connect(self._on_brain_reply)
         worker.failed.connect(self._on_brain_error)
+        worker.tier_changed.connect(self.window.router_tier_changed)
+        worker.notice.connect(self.window.chat_notice_requested)
         self._run_in_thread(worker)
 
     def _on_brain_reply(self, reply: str) -> None:
@@ -331,6 +350,7 @@ class AgnesAppController(QObject):
         self.window.start_talking()
 
         speech_worker = SpeechWorker(self.voice, reply, reaction_wav=None)
+        speech_worker.speaking_changed.connect(self.window.voice_playback_changed)
         speech_worker.finished.connect(self.window.finish_talking)
         self._run_in_thread(speech_worker)
 
@@ -372,7 +392,7 @@ class AgnesAppController(QObject):
                 self.action_observer.start()
             else:
                 self.action_observer.stop()
-            self.window.set_observer_active_ui(self.action_observer.is_running())
+            self.window.observer_ui_changed.emit(self.action_observer.is_running())
         return {"ok": True, **self.action_observer.status()}
 
     def handle_main_window_analysis(self) -> None:

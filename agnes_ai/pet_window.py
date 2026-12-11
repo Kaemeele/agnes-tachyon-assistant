@@ -324,9 +324,20 @@ class AgnesPetWindow(QWidget):
     main_window_analyze_requested = pyqtSignal()
     action_observer_toggle_requested = pyqtSignal()
     mic_toggle_requested = pyqtSignal()
+    router_tier_changed = pyqtSignal(int)
+    voice_playback_changed = pyqtSignal(bool)
+    game_state_changed = pyqtSignal(bool)
+    observer_ui_changed = pyqtSignal(bool)
+    chat_notice_requested = pyqtSignal(str)
 
     def __init__(self, config: AgnesConfig) -> None:
         super().__init__()
+        _queued = Qt.ConnectionType.QueuedConnection
+        self.router_tier_changed.connect(self.on_router_processing, _queued)
+        self.voice_playback_changed.connect(self.on_voice_playback, _queued)
+        self.game_state_changed.connect(self.on_game_copilot_state, _queued)
+        self.observer_ui_changed.connect(self.set_observer_active_ui, _queued)
+        self.chat_notice_requested.connect(lambda t: self.chat_bar.set_response(t), _queued)
         self.cfg = config
         self.scale_factor = float(os.getenv("AGNES_SCALE", "1.0"))
         self.sprite_w = int(self.cfg.frame_width * self.scale_factor)

@@ -2104,6 +2104,39 @@ class AgnesBrain:
         on_voice_notice: Callable[[str], None] | None = None,
         on_sentence: Callable[[str], None] | None = None,
     ) -> str:
+        t0 = time.perf_counter()
+        self._last_route = None
+        status = "ok"
+        try:
+            return self._ask_impl(
+                user_message,
+                confirm_callback=confirm_callback,
+                es_voz=es_voz,
+                on_chat_notice=on_chat_notice,
+                on_voice_notice=on_voice_notice,
+                on_sentence=on_sentence,
+            )
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            route = getattr(self, "_last_route", None)
+            label = (
+                f"nivel={route.tier} nodo={route.node_name} modelo={route.model}"
+                if route is not None
+                else "nivel=- nodo=fast-path/cloud"
+            )
+            print(f"[Agnes] {time.perf_counter() - t0:.2f}s {label} estado={status}", flush=True)
+
+    def _ask_impl(
+        self,
+        user_message: str,
+        confirm_callback: Callable[[str, str], bool] | None = None,
+        es_voz: bool = False,
+        on_chat_notice: Callable[[str], None] | None = None,
+        on_voice_notice: Callable[[str], None] | None = None,
+        on_sentence: Callable[[str], None] | None = None,
+    ) -> str:
         """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
         fast_reply = self._try_fast_path(user_message)
         if fast_reply is not None:
@@ -2121,6 +2154,7 @@ class AgnesBrain:
                 route_decision: RouteDecision | None = self.router.resolve_route(
                     user_message, es_voz=es_voz
                 )
+                self._last_route = route_decision
                 if route_decision is not None:
                     ModelRouter.emit_tier_notices(
                         route_decision,

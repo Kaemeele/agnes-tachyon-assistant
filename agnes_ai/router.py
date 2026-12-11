@@ -1,4 +1,4 @@
-"""Enrutador dinámico de modelos (Torre LAN -> Laptop Local -> Oracle Cloud) con escalera de 3 niveles."""
+﻿"""Enrutador dinÃ¡mico de modelos (Torre LAN -> Laptop Local -> Oracle Cloud) con escalera de 3 niveles."""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ import os
 from typing import Any, Callable
 import urllib.request
 
+import httpx
 from openai import OpenAI
+
+_OLLAMA_TIMEOUT = httpx.Timeout(15.0, connect=2.0)
 
 
 @dataclass(frozen=True)
@@ -81,27 +84,27 @@ class ModelRouter:
         low = text.lower()
         cues = (
             "novedad", "noticia", "actualidad", "esta semana", "hoy en",
-            "qué pasó", "que paso", "último de", "ultimo de", "lanzó", "lanzo",
-            "anunció", "anuncio", "recientes",
+            "quÃ© pasÃ³", "que paso", "Ãºltimo de", "ultimo de", "lanzÃ³", "lanzo",
+            "anunciÃ³", "anuncio", "recientes",
         )
         return any(c in low for c in cues)
 
     @staticmethod
     def classify_tier(user_message: str, es_voz: bool = False) -> tuple[int, bool]:
-        """Devuelve (tier, is_code) según la complejidad del mensaje."""
+        """Devuelve (tier, is_code) segÃºn la complejidad del mensaje."""
         q = user_message.lower()
         code_kw = (
-            "código", "codigo", "script", "python", "javascript", "typescript",
-            "función", "funcion", "clase", "api", "sql", "arquitectura", "refactor",
+            "cÃ³digo", "codigo", "script", "python", "javascript", "typescript",
+            "funciÃ³n", "funcion", "clase", "api", "sql", "arquitectura", "refactor",
             "programa", "html", "css", "react", "json", "regex", "```",
         )
         complex_kw = (
-            "proyecto", "sistema", "módulo", "modulo", "diseña", "disena",
+            "proyecto", "sistema", "mÃ³dulo", "modulo", "diseÃ±a", "disena",
             "implementa", "migra", "integra", "end-to-end", "completo",
         )
         analysis_kw = (
-            "error", "bug", "depurar", "debug", "traceback", "excepción", "excepcion",
-            "por qué", "por que", "analiza", "explica", "compara", "resume",
+            "error", "bug", "depurar", "debug", "traceback", "excepciÃ³n", "excepcion",
+            "por quÃ©", "por que", "analiza", "explica", "compara", "resume",
         )
 
         is_code = any(k in q for k in code_kw)
@@ -148,7 +151,7 @@ class ModelRouter:
                 is_code=is_code,
                 num_predict=num_predict,
                 num_ctx=num_ctx,
-                client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama"),
+                client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
             )
 
         local_models = self.probe_ollama(self.local_url, timeout=0.3)
@@ -164,7 +167,7 @@ class ModelRouter:
                 is_code=is_code,
                 num_predict=num_predict,
                 num_ctx=num_ctx,
-                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama"),
+                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
             )
 
         if self.oci_enabled:
@@ -177,7 +180,7 @@ class ModelRouter:
                     tier=tier,
                     is_code=is_code,
                     num_predict=num_predict,
-                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key),
+                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key, timeout=_OLLAMA_TIMEOUT, max_retries=0),
                 )
             if self.oci_config_file and self.oci_compartment_id and self.oci_model_id:
                 return RouteDecision(
@@ -229,7 +232,7 @@ class ModelRouter:
         choices = resp.data.chat_response.choices
         if choices and choices[0].message.content:
             return choices[0].message.content[0].text.strip()
-        raise RuntimeError("Respuesta vacía de Oracle Cloud GenAI SDK")
+        raise RuntimeError("Respuesta vacÃ­a de Oracle Cloud GenAI SDK")
 
     @staticmethod
     def emit_tier_notices(
