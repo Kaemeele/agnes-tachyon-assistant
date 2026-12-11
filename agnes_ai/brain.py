@@ -1803,6 +1803,36 @@ class AgnesBrain:
             extra_body=extra,
         )
 
+    @staticmethod
+    def _needs_direct_web_search(text: str) -> bool:
+        low = text.lower()
+        cues = (
+            "novedad", "novedades", "noticia", "noticias", "actualidad",
+            "esta semana", "hoy en", "qué pasó", "que paso", "último de",
+            "ultimo de", "lanzó", "lanzo", "anunció", "anuncio",
+        )
+        return any(c in low for c in cues)
+
+    @staticmethod
+    def _select_relevant_tools(text: str) -> list[dict[str, Any]]:
+        low = text.lower()
+        selected_names: set[str] = set()
+        rules = (
+            (("youtube", "música", "musica", "canción", "cancion", "reproduce", "pon "), {"reproducir_youtube", "reproducir_algoritmo_youtube", "automatizar_teclado_gui"}),
+            (("abre", "abrir", "inicia", "juego", "steam", "lol", "vscode", "programa", "app"), {"abrir_aplicacion_o_juego", "abrir_programa", "abrir_navegador"}),
+            (("pantalla", "ves", "ventana", "captura"), {"capturar_pantalla", "obtener_ventana_activa", "analizar_ventana_principal"}),
+            (("comando", "powershell", "cmd", "terminal", "sistema"), {"ejecutar_comando_sistema", "ejecutar_comando_proyecto", "obtener_info_sistema"}),
+            (("archivo", "carpeta", "crea", "crear", "escribe", "código", "codigo", "script"), {"crear_archivo_proyecto", "gestionar_archivos", "leer_archivo_universal"}),
+            (("busca", "buscar", "web", "google", "internet"), {"buscar_web"}),
+            (("juega", "jugar", "detén", "deten", "modo jugador"), {"iniciar_modo_jugador", "detener_modo_jugador"}),
+        )
+        for cues, names in rules:
+            if any(c in low for c in cues):
+                selected_names.update(names)
+        if not selected_names:
+            return OPENAI_TOOLS[:6]
+        return [t for t in OPENAI_TOOLS if t.get("function", {}).get("name") in selected_names]
+
     def _ask_openai_compatible(
         self,
         client: OpenAI,
@@ -1860,7 +1890,7 @@ class AgnesBrain:
             resp = client.chat.completions.create(
                 model=model,
                 messages=local_history,
-                tools=OPENAI_TOOLS,
+                tools=self._select_relevant_tools(user_message),
                 tool_choice="auto",
                 temperature=0.7,
             )
@@ -2115,10 +2145,23 @@ class AgnesBrain:
                                 if route_decision.provider == "ollama_local":
                                     extra_body["keep_alive"] = "30s"
                             fast_tier1 = route_decision.tier == 1 and self._is_trivial_tier1_chat(user_message)
+                            prompt_for_model = user_message
+                            if not fast_tier1 and self._needs_direct_web_search(user_message):
+                                web_hits = _duckduckgo_html_search(user_message, max_results=4)
+                                if web_hits:
+                                    snippets = "\n".join(
+                                        f"- {h.get('titulo', '')}: {h.get('resumen', '')}"
+                                        for h in web_hits
+                                    )
+                                    prompt_for_model = (
+                                        f"{user_message}\n\n[Resultados web recientes]\n{snippets}\n"
+                                        "Responde de forma breve y directa usando estos resultados."
+                                    )
+                                    fast_tier1 = True
                             draft = self._ask_openai_compatible(
                                 route_decision.client,
                                 route_decision.model,
-                                user_message,
+                                prompt_for_model,
                                 max_turns=3,
                                 on_sentence=on_sentence if fast_tier1 else None,
                                 extra_body=extra_body,
