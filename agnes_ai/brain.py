@@ -1816,6 +1816,8 @@ class AgnesBrain:
     @staticmethod
     def _select_relevant_tools(text: str) -> list[dict[str, Any]]:
         low = text.lower()
+        if ModelRouter.is_news_query(low):
+            return [t for t in OPENAI_TOOLS if t.get("function", {}).get("name") == "buscar_web"]
         selected_names: set[str] = set()
         rules = (
             (("youtube", "música", "musica", "canción", "cancion", "reproduce", "pon "), {"reproducir_youtube", "reproducir_algoritmo_youtube", "automatizar_teclado_gui"}),
@@ -2147,7 +2149,14 @@ class AgnesBrain:
                             fast_tier1 = route_decision.tier == 1 and self._is_trivial_tier1_chat(user_message)
                             prompt_for_model = user_message
                             if not fast_tier1 and self._needs_direct_web_search(user_message):
-                                web_hits = _duckduckgo_html_search(user_message, max_results=4)
+                                if on_chat_notice:
+                                    on_chat_notice(ModelRouter.NOTICE_WEB)
+                                if on_voice_notice:
+                                    on_voice_notice(ModelRouter.NOTICE_WEB)
+                                try:
+                                    web_hits = _duckduckgo_html_search(user_message, max_results=3)
+                                except Exception:
+                                    web_hits = []
                                 if web_hits:
                                     snippets = "\n".join(
                                         f"- {h.get('titulo', '')}: {h.get('resumen', '')}"

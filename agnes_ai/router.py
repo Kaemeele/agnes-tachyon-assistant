@@ -74,6 +74,18 @@ class ModelRouter:
         except Exception:
             return set()
 
+    NOTICE_WEB = "Revisando los datos en la red..."
+
+    @staticmethod
+    def is_news_query(text: str) -> bool:
+        low = text.lower()
+        cues = (
+            "novedad", "noticia", "actualidad", "esta semana", "hoy en",
+            "qué pasó", "que paso", "último de", "ultimo de", "lanzó", "lanzo",
+            "anunció", "anuncio", "recientes",
+        )
+        return any(c in low for c in cues)
+
     @staticmethod
     def classify_tier(user_message: str, es_voz: bool = False) -> tuple[int, bool]:
         """Devuelve (tier, is_code) según la complejidad del mensaje."""
@@ -93,6 +105,8 @@ class ModelRouter:
         )
 
         is_code = any(k in q for k in code_kw)
+        if not is_code and ModelRouter.is_news_query(q):
+            return 1, False
         if any(k in q for k in complex_kw) or len(user_message) > 260 or (is_code and len(user_message) > 120):
             return 3, is_code
         if is_code or any(k in q for k in analysis_kw) or (not es_voz and len(user_message) > 110):

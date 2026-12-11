@@ -701,14 +701,34 @@ def _resolve_in_workspace(rel_or_path: str) -> Path | None:
     return resolved
 
 
-def _duckduckgo_html_search(consulta: str, max_results: int = 5) -> list[dict[str, str]]:
+SEARCH_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+SEARCH_CACHE_TTL = 900.0
+_SEARCH_CACHE_LOCK = threading.Lock()
+
+
+def _duckduckgo_html_search(consulta: str, max_results: int = 3) -> list[dict[str, str]]:
+    max_results = max(1, min(max_results, 3))
+    key = " ".join(consulta.lower().split())
+    now = time.monotonic()
+    with _SEARCH_CACHE_LOCK:
+        cached = SEARCH_CACHE.get(key)
+        if cached and now - cached[0] < SEARCH_CACHE_TTL:
+            return cached[1][:max_results]
+    results = _duckduckgo_fetch(consulta, max_results)
+    if results:
+        with _SEARCH_CACHE_LOCK:
+            SEARCH_CACHE[key] = (now, results)
+    return results
+
+
+def _duckduckgo_fetch(consulta: str, max_results: int) -> list[dict[str, str]]:
     """Búsqueda web gratuita sin API key vía DuckDuckGo HTML."""
     url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(consulta)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=4) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
 
     snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', html, flags=re.DOTALL)
@@ -718,7 +738,7 @@ def _duckduckgo_html_search(consulta: str, max_results: int = 5) -> list[dict[st
         clean_title = re.sub(r"<[^>]+>", "", title).strip()
         clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
         if clean_title or clean_snippet:
-            results.append({"titulo": clean_title, "resumen": clean_snippet})
+            results.append({"titulo": clean_title[:140], "resumen": clean_snippet[:140]})
     return results
 
 
