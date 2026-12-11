@@ -1,39 +1,19 @@
-# Secretos y configuración local
 .env
-.env.local
-
-# Python y caché
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
 .venv/
-venv/
-
-# Audios temporales, logs y caché de voz TTS
-*.mp3
-agnes_ai/cache_voz/
-*.log
-*.pid
-*.lock
-
-# Compilación y artefactos pesados locales
-build/
-dist/
-*.spec
-*.exe
-*.lnk
-AgnesTachyon_Portable/
-
-# Datos de ejecución, bases de datos y proyectos generados
-workspace_proyectos/
+Release/
+assets/
+__pycache__/
+*.onnx
+*.bin
+*.wav
+*.png
 *.db
-*.sqlite*
+*.log
+workspace_proyectos/
 
-# Demo web independiente (se sube en su propio repositorio)
-agnes-web-demo/
-
+build/
+*.exe
+*.spec
 *.lnk
+agnes_ai/cache_voz/
 
-assets/models/*.onnx
-assets/models/*.bin

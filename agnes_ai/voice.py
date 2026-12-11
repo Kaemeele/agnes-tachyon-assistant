@@ -373,7 +373,7 @@ class AgnesVoice:
                 self._tts_queue.task_done()
 
     def enqueue_sentence(self, sentence: str) -> None:
-        clean = sentence.strip()
+        clean = clean_text_for_speech(sentence).strip()
         if clean and not self.sfx_muted:
             self._tts_queue.put(clean)
 
@@ -385,8 +385,67 @@ class AgnesVoice:
             except queue.Empty:
                 break
 
+    def _synthesize_kokoro_wav(self, text: str) -> Path | None:
+        """Sintetiza audio local con kokoro-onnx (ef_dora) si el modelo está disponible."""
+        try:
+            from kokoro_onnx import Kokoro  # type: ignore
+        except Exception:
+            return None
+
+        model_path = os.getenv("KOKORO_MODEL_PATH", "kokoro-v1.0.onnx")
+        voices_path = os.getenv("KOKORO_VOICES_PATH", "voices-v1.0.bin")
+        if not (Path(model_path).exists() and Path(voices_path).exists()):
+            return None
+
+        kokoro = getattr(self, "_kokoro_instance", None)
+        if kokoro is None:
+            kokoro = Kokoro(model_path, voices_path)
+            self._kokoro_instance = kokoro
+
+        samples, sample_rate = kokoro.create(
+            text, voice="ef_dora", speed=1.15, lang="es"
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix="agnes_kokoro_", suffix=".wav")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(pcm.tobytes())
+        return tmp_path
+
+    def _synthesize_fish_local(self, text: str) -> Path | None:
+        """Prioridad 1: Servidor local de Fish Speech con audio de referencia japonés."""
+        fish_url = os.getenv("FISH_LOCAL_URL", "http://192.168.0.167:8080/v1/tts").strip()
+        if not fish_url:
+            return None
+        ref_audio_path = Path(os.getenv("FISH_REF_AUDIO", "assets/agnes_ref_jp.wav").strip())
+        ref_text = os.getenv("FISH_REF_TEXT", "").strip()
+        try:
+            payload: dict[str, object] = {"text": text, "format": "wav"}
+            if ref_audio_path.exists():
+                import base64
+                payload["references"] = [
+                    {
+                        "audio": base64.b64encode(ref_audio_path.read_bytes()).decode("ascii"),
+                        "text": ref_text,
+                    }
+                ]
+            resp = requests.post(fish_url, json=payload, timeout=1.5)
+            if resp.status_code != 200 or not resp.content:
+                return None
+            fd, tmp_name = tempfile.mkstemp(prefix="agnes_fish_", suffix=".wav")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            tmp_path.write_bytes(resp.content)
+            return tmp_path
+        except Exception:
+            return None
+
     def speak_blocking(self, text: str, reaction_wav: str | None = None) -> None:
-        """Sintetiza Ãºnicamente en espaÃ±ol (Fish Audio -> edge-tts + hook RVC) y reproduce el audio."""
+        """Sintetiza únicamente en español (Fish Speech -> edge-tts -> kokoro-onnx ef_dora)."""
         if self.sfx_muted:
             return
         if reaction_wav:
@@ -398,7 +457,14 @@ class AgnesVoice:
 
         final_file: Path | None = None
         try:
-            final_file = self.synthesize_to_mp3(spoken_text)
+            final_file = self._synthesize_fish_local(spoken_text)
+            if final_file is None:
+                try:
+                    final_file = self.synthesize_to_mp3(spoken_text)
+                except Exception:
+                    final_file = self._synthesize_kokoro_wav(spoken_text)
+            if final_file is None:
+                return
             pygame.mixer.music.load(str(final_file))
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy():

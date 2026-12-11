@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
 from .config_loader import ROOT_DIR
 
+load_dotenv(ROOT_DIR / ".env")
 
-RAG_DB_PATH = ROOT_DIR / "memoria_rag.db"
+
+def _resolve_rag_db_path() -> Path:
+    raw = os.getenv("RAG_DB_PATH", "").strip()
+    if not raw:
+        return ROOT_DIR / "memoria_rag.db"
+    p = Path(raw)
+    if not p.is_absolute():
+        p = ROOT_DIR / p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+RAG_DB_PATH = _resolve_rag_db_path()
 INDEXABLE_EXTS = {".java", ".kt", ".py", ".ts", ".tsx", ".sql", ".md", ".pdf"}
 SKIP_DIRS = {".git", "node_modules", "dist", "build", "__pycache__", ".venv", "venv"}
 

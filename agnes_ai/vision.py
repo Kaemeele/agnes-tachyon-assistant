@@ -181,3 +181,79 @@ def analizar_ventana_principal(brain: AgnesBrain, pregunta_usuario: str = "") ->
         "titulo": title,
         "error": f"No se pudo analizar la ventana '{title}': {last_err}",
     }
+
+
+def capturar_ventana_juego(game_title: str) -> tuple[bytes, dict[str, int]] | None:
+    """Captura la ventana del juego objetivo en JPEG (máx 1280x720, calidad 80)."""
+    q = game_title.strip().lower()
+    if not q:
+        return None
+
+    target_win = None
+    for win in gw.getAllWindows():
+        if not _is_valid_main_window(win):
+            continue
+        if q in str(getattr(win, "title", "")).lower():
+            target_win = win
+            break
+
+    if target_win is None:
+        return None
+
+    bbox = {
+        "left": int(getattr(target_win, "left", 0)),
+        "top": int(getattr(target_win, "top", 0)),
+        "width": max(1, int(getattr(target_win, "width", 1))),
+        "height": max(1, int(getattr(target_win, "height", 1))),
+    }
+    with mss.mss() as sct:
+        raw = sct.grab(bbox)
+        img = Image.frombytes("RGB", raw.size, raw.rgb)
+
+    img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80, optimize=True)
+    return buf.getvalue(), bbox
+
+
+def detectar_plantilla_juego(
+    frame_jpeg: bytes,
+    game_slug: str,
+    threshold: float = 0.85,
+) -> dict[str, Any] | None:
+    """Busca coincidencias rápidas con cv2.matchTemplate en assets/game_templates/<juego>/."""
+    try:
+        import cv2  # type: ignore
+        import numpy as np
+    except Exception:
+        return None
+
+    from .config_loader import ROOT_DIR
+
+    tpl_dir = ROOT_DIR / "assets" / "game_templates" / game_slug.strip().lower().replace(" ", "_")
+    if not tpl_dir.exists():
+        return None
+
+    arr = np.frombuffer(frame_jpeg, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+
+    for tpl_path in tpl_dir.glob("*.png"):
+        tpl = cv2.imread(str(tpl_path), cv2.IMREAD_COLOR)
+        if tpl is None:
+            continue
+        th, tw = tpl.shape[:2]
+        fh, fw = frame.shape[:2]
+        if th > fh or tw > fw:
+            continue
+        res = cv2.matchTemplate(frame, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val >= threshold:
+            return {
+                "template": tpl_path.stem,
+                "score": float(max_val),
+                "x": int(max_loc[0] + tw // 2),
+                "y": int(max_loc[1] + th // 2),
+            }
+    return None

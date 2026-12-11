@@ -353,6 +353,7 @@ class TelegramBridge:
         app.add_error_handler(self._on_error)
 
         await app.initialize()
+        await app.bot.delete_webhook(drop_pending_updates=True)
         me = await app.bot.get_me()
         await app.start()
         assert app.updater is not None

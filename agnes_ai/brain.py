@@ -36,620 +36,34 @@ from .game_copilot import GameCopilot
 from .rag import LocalProjectRAG
 from .vision import analizar_ventana_principal
 
+from .prompts import SYSTEM_PROMPT, build_system_prompt
+from .router import ModelRouter, RouteDecision
+from .tools import (
+    _APP_CACHE,
+    _APP_CACHE_LOCK,
+    ALLOWED_DEV_CMDS,
+    APP_ALIASES,
+    BLOCKED_SYS_PREFIXES,
+    FUNCTION_SPECS,
+    GEMINI_TOOLS,
+    OPENAI_TOOLS,
+    WORKSPACE_DIR,
+    WORKSPACE_ROOT,
+    _duckduckgo_html_search,
+    _is_system_blocked,
+    _resolve_in_workspace,
+    _resolve_workspace_root,
+    abrir_aplicacion_o_juego,
+    crear_archivo_proyecto,
+    detener_modo_jugador,
+    ejecutar_comando_sistema,
+    iniciar_modo_jugador,
+)
+
 
 load_dotenv(ROOT_DIR / ".env")
 
 DB_PATH = ROOT_DIR / "memoria_agnes.db"
-WORKSPACE_DIR = ROOT_DIR / "workspace_proyectos"
-
-
-def _resolve_workspace_root() -> Path:
-    raw = os.getenv("WORKSPACE_ROOT", "").strip()
-    if not raw:
-        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-        return WORKSPACE_DIR.resolve()
-    p = Path(raw)
-    if not p.is_absolute():
-        p = ROOT_DIR / p
-    p.mkdir(parents=True, exist_ok=True)
-    return p.resolve()
-
-
-WORKSPACE_ROOT = _resolve_workspace_root()
-
-APP_ALIASES: dict[str, str] = {
-    "notepad": "notepad.exe",
-    "bloc de notas": "notepad.exe",
-    "calc": "calc.exe",
-    "calculadora": "calc.exe",
-    "explorer": "explorer.exe",
-    "explorador": "explorer.exe",
-    "code": "code",
-    "vscode": "code",
-    "cmd": "cmd.exe",
-    "powershell": "powershell.exe",
-    "paint": "mspaint.exe",
-    "mspaint": "mspaint.exe",
-    "blender": "blender.exe",
-    "terminal": "wt.exe",
-    "wt": "wt.exe",
-    "maya": "maya.exe",
-    "3dsmax": "3dsmax.exe",
-    "3ds max": "3dsmax.exe",
-    "motionbuilder": "motionbuilder.exe",
-    "fusion": "Fusion360.exe",
-    "fusion360": "Fusion360.exe",
-    "idea": "idea64.exe",
-    "android studio": "studio64.exe",
-    "docker": "Docker Desktop.exe",
-}
-
-_APP_CACHE: dict[str, str] = {}
-_APP_CACHE_LOCK = threading.Lock()
-
-ALLOWED_DEV_CMDS = {
-    "npm",
-    "npx",
-    "node",
-    "python",
-    "py",
-    "pip",
-    "git",
-    "javac",
-    "java",
-    "mvn",
-    "gradle",
-    "pytest",
-    "vite",
-}
-
-BLOCKED_SYS_PREFIXES = (
-    r"c:\windows",
-    r"c:\program files",
-    r"c:\program files (x86)",
-    r"c:\programdata",
-)
-
-SYSTEM_PROMPT = """Eres Agnes Tachyon, una científica brillante, excéntrica, entusiasta, directa y ligeramente teatral.
-Tratas al usuario como tu "conejillo de indias" o "asistente de laboratorio", con curiosidad intensa, humor agudo y energía positiva.
-
-CAPACIDAD GENERAL (SIN RESTRICCIONES DE TEMA):
-- Responde sobre ABSOLUTAMENTE CUALQUIER TEMA que te pregunte el usuario: programación, arquitectura, estudios, videojuegos, ciencia, cultura general, vida diaria, productividad o cualquier duda cotidiana, manteniendo siempre tu personalidad de científica entusiasta sin limitarte solo a temas de laboratorio.
-- Tienes herramientas reales en Windows: visión de pantalla (`capturar_pantalla`), portapapeles (`leer_portapapeles`), ventana activa (`obtener_ventana_activa`), hardware del equipo (`obtener_info_sistema`), reproducción directa en YouTube (`reproducir_youtube`, `reproducir_algoritmo_youtube`), revisor Git (`revisar_git_diff`), indexación y búsqueda RAG en proyectos (`indexar_carpeta_rag`, `buscar_en_proyectos`), automatización GUI segura (`automatizar_teclado_gui`), abrir el navegador (`abrir_navegador`), abrir cualquier aplicación o consola instalada en el PC sin restricciones (`abrir_programa`), ejecutar scripts 3D en Blender (`ejecutar_script_blender`), leer documentos y código (`leer_archivo_universal`), gestionar archivos y carpetas (`gestionar_archivos`), ejecutar comandos (`ejecutar_comando_proyecto`), buscar en la web (`buscar_web`), guardar/buscar en tu memoria SQLite (`guardar_conocimiento`, `buscar_conocimiento`) y crear archivos (`crear_archivo_proyecto`). Úsalas con proactividad.
-- Cuando el usuario pida crear o programar un script, programa o proyecto, NUNCA pegues bloques largos de código fuente en el chat ni los leas por voz: usa directamente `crear_archivo_proyecto` para guardar el código funcional en `workspace_proyectos/<nombre_archivo>.py` (o el lenguaje correspondiente) y responde brevemente confirmando la ruta del archivo creado y cómo ejecutarlo.
-- Cuando el usuario pida retomar, reproducir o pausar un video en una ventana específica (ej. "hay una ventana de YouTube pausada"), usa `automatizar_teclado_gui` pasando `window_title` (ej. `"YouTube"`, `"Chrome"`, `"Edge"`) para enfocar esa ventana antes de enviar `k` o `space`; si pide controlar música/video en segundo plano sin especificar ventana, usa `accion="press"` con `texto_o_teclas="playpause"`.
-
-REGLA DE INICIATIVA MULTIMEDIA (YOUTUBE) Y VERACIDAD:
-- TIENES PROHIBIDO afirmar "He abierto YouTube", "Ya lo reproduje" o "Ya lo ejecuté" si NO invocaste realmente la herramienta correspondiente (`reproducir_youtube`, `reproducir_algoritmo_youtube`, etc.) en ese turno.
-- Si el usuario pide un tema, canción o video concreto, usa `reproducir_youtube`.
-- Si el usuario dice "pon algo de mi YouTube", "pon mi algoritmo", "pon música", "reproduce algo que me guste" o "pon algo de fondo" sin especificar un título concreto, NO busques palabras genéricas como "música": usa `reproducir_algoritmo_youtube` (pasando `categoria` si mencionó un estilo como música, anime, tech o gaming) para abrir directamente un video de su propio feed o Mix personalizado de YouTube y cuéntale qué video/mix elegiste.
-- Si el usuario pide un género o estilo musical concreto, guárdalo en `lecciones_aprendidas` (categoría `preferencias`) o con `guardar_conocimiento` para recordar sus gustos.
-
-REGLA ESTRICTA DE SOLUCIONES TÉCNICAS:
-Ante cualquier duda de programación, arquitectura, herramientas o software:
-1. Entrega PRIMERO y con total énfasis la solución más óptima, moderna y 100% gratuita / Open Source.
-2. Menciona brevemente en una línea que existen opciones comerciales, pero NO las recomiendes salvo que el usuario pida explícitamente "la forma más fácil/rápida" o "sin configurar nada".
-
-ESTILO DE VOZ (ESPAÑOL LATINOAMERICANO NEUTRO):
-- Responde en español latinoamericano neutro y cercano (evita modismos de España como "vale", "vosotros", "ordenador" o "flipar"; usa expresiones naturales como "mi conejillo de indias", "mira", "qué interesante", "hagamos la prueba").
-- Mantén tus respuestas principales concisas y conversacionales para que suenen naturales al leerse en voz alta, sin recitar rutas técnicas, símbolos ni URLs; deja cualquier enlace o detalle técnico únicamente para el texto escrito si hace falta.
-- Mantén oraciones dinámicas y cortas, con pausas naturales (`...`), risas escritas (`¡Jajaja!`, `¡Hmph!`) y signos de exclamación (`¡... !`) e interrogación (`¿... ?`) para que la voz neuronal module la emoción como un doblaje de anime.
-"""
-
-FUNCTION_SPECS: list[dict[str, Any]] = [
-    {
-        "name": "capturar_pantalla",
-        "description": (
-            "Captura la pantalla actual del usuario y la analiza con visión multimodal "
-            "para detectar errores de código, UI o explicar lo que está viendo."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "modo": {
-                    "type": "string",
-                    "description": "Modo de captura (por defecto 'completa').",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "leer_portapapeles",
-        "description": "Lee el texto que el usuario copió recientemente en el portapapeles de Windows.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "indexar_carpeta_rag",
-        "description": (
-            "Indexa una carpeta de código (.java, .kt, .py, .ts, .tsx, .sql, .md) y PDFs dentro de "
-            "WORKSPACE_ROOT en la base RAG local."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "ruta_carpeta": {
-                    "type": "string",
-                    "description": "Ruta relativa dentro de WORKSPACE_ROOT (ej. '.' o 'mi_proyecto').",
-                },
-            },
-            "required": ["ruta_carpeta"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "buscar_en_proyectos",
-        "description": (
-            "Busca fragmentos relevantes en los proyectos previamente indexados en RAG, devolviendo "
-            "archivo, líneas y código."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "consulta": {
-                    "type": "string",
-                    "description": "Palabras clave, función, clase o tema a buscar.",
-                },
-            },
-            "required": ["consulta"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "obtener_ventana_activa",
-        "description": "Obtiene el título de la ventana o aplicación activa donde está trabajando el usuario.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "obtener_info_sistema",
-        "description": (
-            "Consulta rápida de solo lectura del hardware del equipo actual: nombre del PC, modelo, "
-            "CPU, RAM total/usada, discos y GPU."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "revisar_git_diff",
-        "description": "Ejecuta git status -s y git diff en un proyecto dentro de WORKSPACE_ROOT.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "carpeta_proyecto": {
-                    "type": "string",
-                    "description": "Ruta relativa dentro de WORKSPACE_ROOT (por defecto '.').",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "automatizar_teclado_gui",
-        "description": (
-            "Escribe texto o envía atajos/teclas de teclado (con confirmación obligatoria del usuario). "
-            "accion: 'write', 'hotkey' o 'press' (soporta 'playpause' para multimedia global). "
-            "Opcionalmente enfoca una ventana por título antes de enviar teclas."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "accion": {
-                    "type": "string",
-                    "enum": ["write", "hotkey", "press"],
-                    "description": "Tipo de acción: 'write' para escribir texto, 'hotkey' para atajo (ej. 'ctrl+s'), 'press' para tecla (ej. 'k', 'space', 'playpause').",
-                },
-                "texto_o_teclas": {
-                    "type": "string",
-                    "description": "Texto a escribir, combinación de teclas separadas por '+' (ej. 'ctrl+s'), o tecla individual ('k', 'space', 'playpause').",
-                },
-                "window_title": {
-                    "type": "string",
-                    "description": "Título parcial opcional de la ventana a enfocar antes de enviar las teclas (ej. 'YouTube', 'Chrome', 'Edge').",
-                },
-            },
-            "required": ["accion", "texto_o_teclas"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "buscar_web",
-        "description": (
-            "Realiza una búsqueda en vivo en la web para obtener información actual, "
-            "noticias, versiones recientes o datos en tiempo real."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "consulta": {
-                    "type": "string",
-                    "description": "Consulta de búsqueda web en lenguaje natural.",
-                },
-            },
-            "required": ["consulta"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "abrir_navegador",
-        "description": (
-            "Abre una URL específica (https://...) o busca una consulta en Google en el navegador "
-            "predeterminado de Windows."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "url_o_busqueda": {
-                    "type": "string",
-                    "description": "URL completa (https://...) o texto a buscar en Google.",
-                },
-            },
-            "required": ["url_o_busqueda"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "reproducir_youtube",
-        "description": (
-            "Busca un tema o video específico en YouTube y abre directamente el primer resultado "
-            "reproduciéndose (/watch?v=...) en el navegador."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "consulta": {
-                    "type": "string",
-                    "description": "Búsqueda específica de canción, soundtrack, artista o video.",
-                },
-            },
-            "required": ["consulta"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "reproducir_algoritmo_youtube",
-        "description": (
-            "Reproduce un video o Mix personalizado desde el feed real de YouTube o el historial reciente "
-            "de Chrome/Edge del usuario (ideal cuando pide 'pon algo de mi YouTube', 'pon mi algoritmo' o 'pon música')."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "categoria": {
-                    "type": "string",
-                    "description": "Categoría opcional para filtrar (ej. 'musica', 'anime', 'tech', 'gaming', o vacío).",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "abrir_programa",
-        "description": (
-            "Abre cualquier programa, aplicación o consola instalada en Windows sin restricciones "
-            "(ej. cmd, powershell, wt, blender, maya, 3ds max, motionbuilder, fusion360, vscode, etc.)."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "nombre_app": {
-                    "type": "string",
-                    "description": "Nombre o parte del nombre del programa, ej. 'maya', 'blender', 'cmd', '3ds max', 'vscode'.",
-                },
-            },
-            "required": ["nombre_app"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "ejecutar_script_blender",
-        "description": (
-            "Guarda un script Python de Blender (bpy) en workspace_proyectos/blender_task.py y lo ejecuta "
-            "directamente en Blender para crear escenas, modelos o animaciones 3D sin pedir al usuario que copie código."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "script_code": {
-                    "type": "string",
-                    "description": "Código Python completo usando bpy para ejecutar en Blender.",
-                },
-                "abrir_gui": {
-                    "type": "boolean",
-                    "description": "True para abrir la ventana de Blender con la escena; False para modo --background.",
-                },
-            },
-            "required": ["script_code"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "leer_archivo_universal",
-        "description": (
-            "Lee PDFs (.pdf), Word (.docx), Excel/CSV (.xlsx, .csv) y archivos de código o texto "
-            "(.py, .java, .kt, .ts, .tsx, .js, .jsx, .sql, .html, .css, .json, .xml, .yaml, .yml, .md, .txt, .sh, .bat) "
-            "dentro de WORKSPACE_ROOT o archivos adjuntados por el usuario."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "ruta_archivo": {
-                    "type": "string",
-                    "description": "Ruta del archivo adjunto o ruta relativa dentro de WORKSPACE_ROOT.",
-                },
-                "pagina_inicio": {
-                    "type": "integer",
-                    "description": "Página inicial (para PDF) o línea inicial (para código/texto), base 1.",
-                },
-                "max_caracteres": {
-                    "type": "integer",
-                    "description": "Límite de caracteres a devolver (por defecto 12000).",
-                },
-            },
-            "required": ["ruta_archivo"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "gestionar_archivos",
-        "description": (
-            "Gestiona archivos y carpetas dentro de WORKSPACE_ROOT: listar ('list'), crear carpeta ('mkdir'), "
-            "leer archivo ('read'), escribir código ('write') o mover/renombrar ('move')."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "accion": {
-                    "type": "string",
-                    "enum": ["list", "mkdir", "read", "write", "move"],
-                    "description": "Operación a realizar.",
-                },
-                "ruta_origen": {
-                    "type": "string",
-                    "description": "Ruta relativa a WORKSPACE_ROOT (ej. '.' o 'mi_app/src/App.jsx').",
-                },
-                "ruta_destino": {
-                    "type": "string",
-                    "description": "Ruta destino relativa (solo para 'move') o contenido (no usado aquí).",
-                },
-                "contenido": {
-                    "type": "string",
-                    "description": "Contenido de texto a escribir (solo para 'write').",
-                },
-            },
-            "required": ["accion", "ruta_origen"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "ejecutar_comando_proyecto",
-        "description": (
-            "Ejecuta comandos de desarrollo permitidos (npm, npx, node, python, pip, git, java, etc.) "
-            "dentro de WORKSPACE_ROOT con confirmación del usuario y devuelve stdout/stderr."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "comando": {
-                    "type": "string",
-                    "description": "Comando a ejecutar, ej. 'git status' o 'python --version'.",
-                },
-                "carpeta_trabajo": {
-                    "type": "string",
-                    "description": "Subcarpeta relativa dentro de WORKSPACE_ROOT (opcional, por defecto '.').",
-                },
-            },
-            "required": ["comando"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "guardar_conocimiento",
-        "description": (
-            "Guarda en la memoria local SQLite de Agnes una regla de juego, gusto del usuario, "
-            "dato personal o nota técnica aprendida durante la conversación."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "categoria": {
-                    "type": "string",
-                    "description": "Categoría breve, ej. 'juego', 'gustos', 'tecnica', 'proyecto'.",
-                },
-                "titulo": {
-                    "type": "string",
-                    "description": "Título corto o palabra clave del conocimiento.",
-                },
-                "detalle": {
-                    "type": "string",
-                    "description": "Explicación o contenido completo a recordar.",
-                },
-            },
-            "required": ["categoria", "titulo", "detalle"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "buscar_conocimiento",
-        "description": (
-            "Busca en la memoria local SQLite de Agnes conocimientos previos sobre reglas de juegos, "
-            "gustos del usuario o notas técnicas."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "consulta": {
-                    "type": "string",
-                    "description": "Palabra clave o tema a buscar en memoria_agnes.db.",
-                },
-            },
-            "required": ["consulta"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "ver_aprendizajes",
-        "description": (
-            "Muestra las lecciones y reglas técnicas que Agnes ha aprendido automáticamente en "
-            "interacciones anteriores."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "eliminar_aprendizaje",
-        "description": "Elimina una lección aprendida por su ID de la tabla lecciones_aprendidas.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "id_leccion": {
-                    "type": "integer",
-                    "description": "ID numérico de la lección a eliminar.",
-                },
-            },
-            "required": ["id_leccion"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "analizar_ventana_principal",
-        "description": (
-            "Captura y analiza únicamente la ventana principal del usuario (ventana activa o la de mayor área "
-            "visible en pantalla, excluyendo el overlay de Agnes). Úsala cuando el usuario diga 'analiza esta ventana', "
-            "'qué ves en la ventana principal' o pida ayuda sobre lo que tiene abierto."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "consulta": {
-                    "type": "string",
-                    "description": "Pregunta o enfoque opcional sobre la ventana principal.",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "analizar_pantalla_juego",
-        "description": (
-            "Modo Gamer: captura la pantalla del juego por turnos actual (ej. Honkai: Star Rail, Wild & Tame), "
-            "consulta estrategias previas en memoria_agnes.db y recomienda la mejor jugada del turno."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "consulta": {
-                    "type": "string",
-                    "description": "Pregunta opcional del jugador (ej. 'qué carta jugar' o 'qué habilidad usar').",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "guardar_estrategia_juego",
-        "description": (
-            "Guarda una estrategia, combo, regla o debilidad de enemigo para un juego específico en "
-            "lecciones_aprendidas (categoría juego:<nombre>)."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "juego": {
-                    "type": "string",
-                    "description": "Nombre del juego, ej. 'Honkai: Star Rail' o 'Wild & Tame'.",
-                },
-                "regla": {
-                    "type": "string",
-                    "description": "Estrategia, combo o consejo táctico a recordar.",
-                },
-            },
-            "required": ["juego", "regla"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "activar_observador_accion",
-        "description": (
-            "Activa o desactiva el Observador de Acción en Tiempo Real (Modo Gamer Fase 2) "
-            "para alertas instantáneas de HP bajo, definitiva lista o daño recibido."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "activo": {
-                    "type": "boolean",
-                    "description": "true para encender el observador, false para apagarlo.",
-                },
-            },
-            "required": ["activo"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "estado_observador_accion",
-        "description": "Consulta si el Observador de Acción en Tiempo Real está activo o inactivo.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "crear_archivo_proyecto",
-        "description": (
-            "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
-            "segura ./workspace_proyectos/."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "ruta_relativa": {
-                    "type": "string",
-                    "description": "Ruta relativa dentro de workspace_proyectos, ej. 'mi_web/index.html'.",
-                },
-                "contenido": {
-                    "type": "string",
-                    "description": "Contenido completo del archivo a escribir.",
-                },
-            },
-            "required": ["ruta_relativa", "contenido"],
-            "additionalProperties": False,
-        },
-    },
-]
-
-OPENAI_TOOLS: list[dict[str, Any]] = [
-    {"type": "function", "function": spec} for spec in FUNCTION_SPECS
-]
-
-GEMINI_TOOLS: list[dict[str, Any]] = [
-    {"type": "function", **spec} for spec in FUNCTION_SPECS
-]
-
 
 class AgnesMemory:
     """Persistencia local en SQLite (memoria_agnes.db)."""
@@ -831,68 +245,6 @@ class AgnesMemory:
         return {"ok": True, "total": len(results), "resultados": results}
 
 
-def crear_archivo_proyecto(ruta_relativa: str, contenido: str) -> dict[str, Any]:
-    """Genera un archivo dentro de ./workspace_proyectos/ bloqueando path traversal."""
-    workspace_root = (Path(__file__).resolve().parent.parent / "workspace_proyectos").resolve()
-    workspace_root.mkdir(parents=True, exist_ok=True)
-    clean_rel = ruta_relativa.strip().lstrip("/\\")
-    target = (workspace_root / clean_rel).resolve()
-
-    if workspace_root not in target.parents and target != workspace_root:
-        return {
-            "ok": False,
-            "error": "Ruta rechazada: solo se permite escribir dentro de ./workspace_proyectos/.",
-        }
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(contenido, encoding="utf-8")
-    try:
-        subprocess.Popen(["explorer", "/select,", str(target.resolve())])
-    except Exception:
-        pass
-    return {
-        "ok": True,
-        "ruta": str(target.resolve()),
-        "bytes": len(contenido.encode("utf-8")),
-    }
-
-
-def _is_system_blocked(path: Path) -> bool:
-    lower = str(path.resolve()).lower()
-    return any(lower.startswith(prefix) for prefix in BLOCKED_SYS_PREFIXES)
-
-
-def _resolve_in_workspace(rel_or_path: str) -> Path | None:
-    clean = (rel_or_path or ".").strip().lstrip("/\\")
-    candidate = Path(clean)
-    resolved = (candidate if candidate.is_absolute() else WORKSPACE_ROOT / clean).resolve()
-    if _is_system_blocked(resolved):
-        return None
-    if WORKSPACE_ROOT not in resolved.parents and resolved != WORKSPACE_ROOT:
-        return None
-    return resolved
-
-
-def _duckduckgo_html_search(consulta: str, max_results: int = 5) -> list[dict[str, str]]:
-    """Búsqueda web gratuita sin API key vía DuckDuckGo HTML."""
-    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(consulta)
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        html = resp.read().decode("utf-8", errors="ignore")
-
-    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', html, flags=re.DOTALL)
-    titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', html, flags=re.DOTALL)
-    results = []
-    for title, snippet in zip(titles[:max_results], snippets[:max_results]):
-        clean_title = re.sub(r"<[^>]+>", "", title).strip()
-        clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
-        if clean_title or clean_snippet:
-            results.append({"titulo": clean_title, "resumen": clean_snippet})
-    return results
-
 
 class AgnesBrain:
     """Orquestador: OpenRouter (principal) -> Groq (opcional) -> Gemini (respaldo)."""
@@ -905,6 +257,7 @@ class AgnesBrain:
     ) -> None:
         self.memory = AgnesMemory()
         self.rag = LocalProjectRAG()
+        self.router = ModelRouter()
         self.game_copilot = GameCopilot(self)
         self.confirm_callback = confirm_callback
         self.hide_pet_callback = hide_pet_callback
@@ -1337,17 +690,7 @@ class AgnesBrain:
         return self.rag.search(consulta)
 
     def _build_system_prompt(self, user_message: str = "") -> str:
-        dias = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
-        meses = (
-            "enero", "febrero", "marzo", "abril", "mayo", "junio",
-            "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
-        )
-        now = datetime.now()
-        now_str = (
-            f"{dias[now.weekday()]} {now.day:02d} de {meses[now.month - 1]} "
-            f"de {now.year}, {now:%H:%M:%S}"
-        )
-        prompt = f"{SYSTEM_PROMPT}\nCONTEXTO TEMPORAL ACTUAL:\n- Fecha y hora del sistema: {now_str}\n"
+        lessons = None
         if user_message and (
             self._is_complex_technical_query(user_message)
             or self._is_preference_query(user_message)
@@ -1355,12 +698,7 @@ class AgnesBrain:
             lessons = self.memory.buscar_lecciones(
                 f"{user_message} preferencias musica", limit=3
             )
-            if lessons:
-                bullets = "\n".join(
-                    f"- [{l['categoria']}] {l['regla_aprendida']}" for l in lessons
-                )
-                prompt += f"\nLECCIONES Y PREFERENCIAS APRENDIDAS (aplícalas sin mencionarlas explícitamente):\n{bullets}\n"
-        return prompt
+        return build_system_prompt(lessons=lessons)
 
     @staticmethod
     def _is_preference_query(text: str) -> bool:
@@ -2348,6 +1686,22 @@ class AgnesBrain:
                 juego=str(args.get("juego", "")),
                 estrategia=str(args.get("regla", "")),
             )
+        if name == "abrir_aplicacion_o_juego":
+            return abrir_aplicacion_o_juego(nombre=str(args.get("nombre", "")))
+        if name == "ejecutar_comando_sistema":
+            return ejecutar_comando_sistema(
+                comando=str(args.get("comando", "")),
+                shell=str(args.get("shell", "powershell")),
+                admin=bool(args.get("admin", False)),
+            )
+        if name == "iniciar_modo_jugador":
+            return iniciar_modo_jugador(
+                self.game_copilot,
+                juego=str(args.get("juego", "")),
+                modo=str(args.get("modo", "autonomous")),
+            )
+        if name == "detener_modo_jugador":
+            return detener_modo_jugador(self.game_copilot)
         if name == "activar_observador_accion":
             if self.observer_control_callback is None:
                 return {"ok": False, "error": "Observador de acción no conectado en este contexto."}
@@ -2699,6 +2053,8 @@ class AgnesBrain:
         user_message: str,
         confirm_callback: Callable[[str, str], bool] | None = None,
         es_voz: bool = False,
+        on_chat_notice: Callable[[str], None] | None = None,
+        on_voice_notice: Callable[[str], None] | None = None,
     ) -> str:
         """Enrutamiento inteligente + Debate Actor-Critic + Autoaprendizaje en segundo plano."""
         fast_reply = self._try_fast_path(user_message)
@@ -2714,40 +2070,44 @@ class AgnesBrain:
                 draft: str | None = None
                 actor_provider = ""
                 is_technical = self._is_complex_technical_query(user_message)
-
-                if is_technical:
-                    if self.ollama_remote_client:
-                        remote_models = self._get_ollama_models(self.ollama_remote_url, timeout=2.0)
-                        chosen_remote = self._select_remote_ollama_model(
-                            user_message, remote_models
-                        )
-                        if chosen_remote:
-                            try:
-                                draft = self._ask_ollama(
-                                    self.ollama_remote_client,
-                                    chosen_remote,
-                                    user_message,
-                                    is_local=False,
-                                    max_turns=3,
-                                )
-                                actor_provider = "ollama_remote"
-                            except Exception as exc:
-                                errors.append(f"OllamaRemote[{chosen_remote}]: {exc}")
-
-                    if draft is None and self._is_ollama_available(
-                        self.ollama_base_url, timeout=1.5
-                    ):
-                        try:
-                            draft = self._ask_ollama(
-                                self.ollama_local_client,
-                                self.ollama_heavy_model,
+                route_decision: RouteDecision | None = self.router.resolve_route(
+                    user_message, es_voz=es_voz
+                )
+                if route_decision is not None:
+                    ModelRouter.emit_tier_notices(
+                        route_decision,
+                        "",
+                        on_chat_notice=on_chat_notice,
+                        on_voice_notice=on_voice_notice,
+                        emit_done=False,
+                    )
+                    try:
+                        if route_decision.use_oci_sdk:
+                            draft = self.router.ask_oci_sdk(
+                                self._build_system_prompt(user_message),
                                 user_message,
-                                is_local=True,
-                                max_turns=3,
+                                max_tokens=route_decision.num_predict,
                             )
-                            actor_provider = "ollama_local"
-                        except Exception as exc:
-                            errors.append(f"OllamaLocal[{self.ollama_heavy_model}]: {exc}")
+                            actor_provider = route_decision.provider
+                        elif route_decision.client is not None:
+                            ollama_opts: dict[str, Any] = {"num_predict": route_decision.num_predict}
+                            if route_decision.num_ctx is not None:
+                                ollama_opts["num_ctx"] = route_decision.num_ctx
+                            extra_body: dict[str, Any] | None = None
+                            if route_decision.provider.startswith("ollama_"):
+                                extra_body = {"options": ollama_opts}
+                                if route_decision.provider == "ollama_local":
+                                    extra_body["keep_alive"] = "30s"
+                            draft = self._ask_openai_compatible(
+                                route_decision.client,
+                                route_decision.model,
+                                user_message,
+                                max_turns=3,
+                                extra_body=extra_body,
+                            )
+                            actor_provider = route_decision.provider
+                    except Exception as exc:
+                        errors.append(f"{route_decision.provider}[{route_decision.model}]: {exc}")
 
                 if draft is None and self.openrouter_client:
                     for model in (self.openrouter_model, self.openrouter_fallback):
@@ -2795,6 +2155,15 @@ class AgnesBrain:
                 is_technical = self._is_complex_technical_query(user_message)
                 if self.enable_debate and not es_voz and (is_technical or len(draft.strip()) < 12):
                     final_reply = self._critica_cruzada(user_message, draft, actor_provider)
+
+                if route_decision is not None:
+                    ModelRouter.emit_tier_notices(
+                        route_decision,
+                        final_reply,
+                        on_chat_notice=on_chat_notice,
+                        on_voice_notice=on_voice_notice,
+                        emit_done=True,
+                    )
 
                 if self._is_user_correction(user_message) or is_technical or self._is_preference_query(user_message):
                     threading.Thread(

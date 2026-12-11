@@ -53,6 +53,7 @@ class SpeechWorker(QObject):
     """Sintetiza con edge-tts y reproduce con pygame en un hilo separado."""
 
     finished = pyqtSignal()
+    speaking_changed = pyqtSignal(bool)
 
     def __init__(self, voice: AgnesVoice, text: str, reaction_wav: str | None = None) -> None:
         super().__init__()
@@ -61,8 +62,12 @@ class SpeechWorker(QObject):
         self.reaction_wav = reaction_wav
 
     def run(self) -> None:
-        self.voice.speak_blocking(self.text, reaction_wav=self.reaction_wav)
-        self.finished.emit()
+        self.speaking_changed.emit(True)
+        try:
+            self.voice.speak_blocking(self.text, reaction_wav=self.reaction_wav)
+        finally:
+            self.speaking_changed.emit(False)
+            self.finished.emit()
 
 
 class MicWorker(QObject):
@@ -173,6 +178,16 @@ class AgnesAppController(QObject):
         self.window.action_observer_toggle_requested.connect(self.toggle_action_observer)
         self.window.mic_toggle_requested.connect(self.toggle_open_mic)
         self.window.chat_bar.sfx_toggled.connect(self.voice.set_sfx_muted)
+        import time as _time
+        self._last_activity_ts = _time.monotonic()
+        self._inactivity_timer = QTimer(self.window)
+        self._inactivity_timer.setInterval(10_000)
+        self._inactivity_timer.timeout.connect(
+            lambda: self.window.check_inactivity_sleep(
+                _time.monotonic() - self._last_activity_ts, threshold=300.0
+            )
+        )
+        self._inactivity_timer.start()
 
         self.voice_transcript_received.connect(
             self.handle_user_message, Qt.ConnectionType.QueuedConnection

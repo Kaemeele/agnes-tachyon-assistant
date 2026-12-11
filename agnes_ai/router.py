@@ -1,0 +1,236 @@
+"""Enrutador dinámico de modelos (Torre LAN -> Laptop Local -> Oracle Cloud) con escalera de 3 niveles."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from typing import Any, Callable
+import urllib.request
+
+from openai import OpenAI
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    provider: str
+    node_name: str
+    base_url: str
+    model: str
+    tier: int
+    is_code: bool
+    num_predict: int
+    num_ctx: int | None = None
+    client: OpenAI | None = None
+    use_oci_sdk: bool = False
+
+
+class ModelRouter:
+    """Gestiona la prioridad de nodos y la escalera de modelos de 3 niveles."""
+
+    NOTICE_THINKING = "Dame un momento, estoy calculando las variables..."
+    NOTICE_CODE_DONE = "Listo, ya tienes el resultado en pantalla"
+
+    def __init__(self) -> None:
+        self.node_name = os.getenv("NODE_NAME", "laptop").strip().lower()
+        self.torre_url = os.getenv(
+            "OLLAMA_TORRE_URL",
+            os.getenv("OLLAMA_REMOTE_URL", "http://192.168.0.167:11434"),
+        ).strip().rstrip("/")
+        self.local_url = os.getenv(
+            "OLLAMA_LOCAL_URL",
+            os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+        ).strip().rstrip("/")
+
+        self.tier1_model = os.getenv("OLLAMA_TIER1_MODEL", os.getenv("OLLAMA_FAST_MODEL", "llama3.2:latest")).strip()
+        self.tier2_chat_model = os.getenv("OLLAMA_TIER2_CHAT_MODEL", "qwen2.5:7b").strip()
+        self.tier2_code_model = os.getenv("OLLAMA_TIER2_CODE_MODEL", os.getenv("OLLAMA_HEAVY_MODEL", "qwen2.5-coder:7b")).strip()
+        self.tier3_chat_model = os.getenv("OLLAMA_TIER3_CHAT_MODEL", os.getenv("OLLAMA_REMOTE_CHAT_MODEL", "qwen2.5:14b")).strip()
+        self.tier3_code_model = os.getenv("OLLAMA_TIER3_CODE_MODEL", os.getenv("OLLAMA_REMOTE_MODEL", "qwen2.5-coder:14b")).strip()
+
+        self.oci_enabled = os.getenv("OCI_GENAI_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+        self.oci_api_base_url = os.getenv("OCI_API_BASE_URL", "").strip().rstrip("/")
+        self.oci_api_key = os.getenv("OCI_API_KEY", "").strip()
+        self.oci_model_id = os.getenv("OCI_MODEL_ID", "").strip()
+        self.oci_config_file = os.getenv("OCI_CONFIG_FILE", "").strip()
+        self.oci_compartment_id = os.getenv("OCI_COMPARTMENT_ID", "").strip()
+
+    @staticmethod
+    def probe_ollama(base_url: str, timeout: float) -> set[str]:
+        if not base_url:
+            return set()
+        try:
+            tags_url = f"{base_url.rstrip('/')}/api/tags"
+            req = urllib.request.Request(tags_url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return set()
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                return {
+                    str(m.get("name", "")).strip()
+                    for m in data.get("models", [])
+                    if isinstance(m, dict) and m.get("name")
+                }
+        except Exception:
+            return set()
+
+    @staticmethod
+    def classify_tier(user_message: str, es_voz: bool = False) -> tuple[int, bool]:
+        """Devuelve (tier, is_code) según la complejidad del mensaje."""
+        q = user_message.lower()
+        code_kw = (
+            "código", "codigo", "script", "python", "javascript", "typescript",
+            "función", "funcion", "clase", "api", "sql", "arquitectura", "refactor",
+            "programa", "html", "css", "react", "json", "regex", "```",
+        )
+        complex_kw = (
+            "proyecto", "sistema", "módulo", "modulo", "diseña", "disena",
+            "implementa", "migra", "integra", "end-to-end", "completo",
+        )
+        analysis_kw = (
+            "error", "bug", "depurar", "debug", "traceback", "excepción", "excepcion",
+            "por qué", "por que", "analiza", "explica", "compara", "resume",
+        )
+
+        is_code = any(k in q for k in code_kw)
+        if any(k in q for k in complex_kw) or len(user_message) > 260 or (is_code and len(user_message) > 120):
+            return 3, is_code
+        if is_code or any(k in q for k in analysis_kw) or (not es_voz and len(user_message) > 110):
+            return 2, is_code
+        return 1, False
+
+    def _pick_model_for_tier(self, tier: int, is_code: bool, available: set[str]) -> str:
+        if tier == 1:
+            candidates = [self.tier1_model, self.tier2_chat_model]
+        elif tier == 2:
+            primary = self.tier2_code_model if is_code else self.tier2_chat_model
+            fallback = self.tier2_chat_model if is_code else self.tier2_code_model
+            candidates = [primary, fallback, self.tier1_model]
+        else:
+            primary = self.tier3_code_model if is_code else self.tier3_chat_model
+            fallback = self.tier3_chat_model if is_code else self.tier3_code_model
+            candidates = [primary, fallback, self.tier2_code_model, self.tier2_chat_model, self.tier1_model]
+
+        for model in candidates:
+            if model and (not available or model in available):
+                return model
+        return next(iter(available), candidates[0])
+
+    def resolve_route(self, user_message: str, es_voz: bool = False) -> RouteDecision | None:
+        """Resuelve el nodo activo siguiendo la prioridad Torre -> Local -> Oracle Cloud."""
+        tier, is_code = self.classify_tier(user_message, es_voz=es_voz)
+        num_predict = {1: 140, 2: 700, 3: 2048}[tier]
+
+        torre_models = self.probe_ollama(self.torre_url, timeout=0.4)
+        if torre_models:
+            model = self._pick_model_for_tier(tier, is_code, torre_models)
+            num_ctx = 16384 if tier == 3 else None
+            return RouteDecision(
+                provider="ollama_torre",
+                node_name="torre",
+                base_url=self.torre_url,
+                model=model,
+                tier=tier,
+                is_code=is_code,
+                num_predict=num_predict,
+                num_ctx=num_ctx,
+                client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama"),
+            )
+
+        local_models = self.probe_ollama(self.local_url, timeout=0.3)
+        if local_models:
+            model = self._pick_model_for_tier(tier, is_code, local_models)
+            num_ctx = 4096 if tier == 3 else None
+            return RouteDecision(
+                provider="ollama_local",
+                node_name="laptop",
+                base_url=self.local_url,
+                model=model,
+                tier=tier,
+                is_code=is_code,
+                num_predict=num_predict,
+                num_ctx=num_ctx,
+                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama"),
+            )
+
+        if self.oci_enabled:
+            if self.oci_api_base_url and self.oci_api_key and self.oci_model_id:
+                return RouteDecision(
+                    provider="oracle_cloud",
+                    node_name="oci",
+                    base_url=self.oci_api_base_url,
+                    model=self.oci_model_id,
+                    tier=tier,
+                    is_code=is_code,
+                    num_predict=num_predict,
+                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key),
+                )
+            if self.oci_config_file and self.oci_compartment_id and self.oci_model_id:
+                return RouteDecision(
+                    provider="oracle_cloud_sdk",
+                    node_name="oci",
+                    base_url="oci-sdk",
+                    model=self.oci_model_id,
+                    tier=tier,
+                    is_code=is_code,
+                    num_predict=num_predict,
+                    use_oci_sdk=True,
+                )
+
+        return None
+
+    def ask_oci_sdk(self, system_prompt: str, user_message: str, max_tokens: int) -> str:
+        """Respaldo mediante SDK oficial de Oracle Cloud (oci)."""
+        import oci  # type: ignore
+
+        config = oci.config.from_file(self.oci_config_file)
+        endpoint = os.getenv(
+            "OCI_ENDPOINT",
+            f"https://inference.generativeai.{config.get('region', 'us-chicago-1')}.oci.oraclecloud.com",
+        )
+        client = oci.generative_ai_inference.GenerativeAiInferenceClient(
+            config=config,
+            service_endpoint=endpoint,
+        )
+        chat_detail = oci.generative_ai_inference.models.ChatDetails(
+            compartment_id=self.oci_compartment_id,
+            serving_mode=oci.generative_ai_inference.models.OnDemandServingMode(
+                model_id=self.oci_model_id
+            ),
+            chat_request=oci.generative_ai_inference.models.GenericChatRequest(
+                messages=[
+                    oci.generative_ai_inference.models.Message(
+                        role="SYSTEM",
+                        content=[oci.generative_ai_inference.models.TextContent(text=system_prompt)],
+                    ),
+                    oci.generative_ai_inference.models.Message(
+                        role="USER",
+                        content=[oci.generative_ai_inference.models.TextContent(text=user_message)],
+                    ),
+                ],
+                max_tokens=max_tokens,
+            ),
+        )
+        resp = client.chat(chat_detail)
+        choices = resp.data.chat_response.choices
+        if choices and choices[0].message.content:
+            return choices[0].message.content[0].text.strip()
+        raise RuntimeError("Respuesta vacía de Oracle Cloud GenAI SDK")
+
+    @staticmethod
+    def emit_tier_notices(
+        decision: RouteDecision,
+        reply: str,
+        on_chat_notice: Callable[[str], None] | None = None,
+        on_voice_notice: Callable[[str], None] | None = None,
+        emit_done: bool = False,
+    ) -> None:
+        if decision.tier < 2:
+            return
+        if not emit_done:
+            if on_chat_notice:
+                on_chat_notice(ModelRouter.NOTICE_THINKING)
+            if on_voice_notice:
+                on_voice_notice(ModelRouter.NOTICE_THINKING)
+        elif decision.is_code and len(reply) > 350 and on_voice_notice:
+            on_voice_notice(ModelRouter.NOTICE_CODE_DONE)

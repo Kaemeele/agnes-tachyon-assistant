@@ -20,3 +20,5 @@ python-telegram-bot>=21.0
 psutil>=6.0.0
 yt-dlp>=2025.1.0
 requests>=2.31.0
+pydirectinput>=1.0.4
+opencv-python>=4.9.0

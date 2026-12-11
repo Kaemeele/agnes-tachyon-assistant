@@ -1,0 +1,10 @@
+.env
+.venv/
+Release/
+assets/
+__pycache__/
+*.onnx
+*.bin
+*.wav
+*.png
+*.db

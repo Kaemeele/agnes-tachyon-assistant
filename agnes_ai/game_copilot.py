@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
+import random
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Any
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Callable
 
 from google.genai import types as genai_types
 
@@ -24,7 +29,10 @@ KNOWN_GAMES = {
     "magic: the gathering": "Magic: The Gathering",
     "limbus company": "Limbus Company",
     "persona": "Persona",
+    "uma musume": "Uma Musume",
 }
+
+COMPETITIVE_COPILOT_ONLY = {"league of legends", "lol", "marvel rivals", "valorant", "cs2"}
 
 
 class GameCopilot:
@@ -145,3 +153,129 @@ class GameCopilot:
                 continue
 
         return {"ok": False, "juego": juego, "error": f"No se pudo analizar el turno: {last_err}"}
+
+
+    def _init_loop_state(self) -> None:
+        if not hasattr(self, "_loop_stop"):
+            self._loop_stop = threading.Event()
+            self._loop_thread: threading.Thread | None = None
+            self._loop_state = "IDLE"
+
+    @staticmethod
+    def _check_kill_switch() -> bool:
+        """Detiene si se presiona F12 o el cursor está en la esquina (0, 0)."""
+        if ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000:  # VK_F12
+            return True
+        pt = ctypes.wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            if pt.x <= 2 and pt.y <= 2:
+                return True
+        return False
+
+    def start_autonomous_loop(
+        self,
+        game_name: str,
+        mode: str = "autonomous",
+        on_voice: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        self._init_loop_state()
+        if self._loop_thread and self._loop_thread.is_alive():
+            return {"ok": False, "error": "Ya hay un bucle de juego activo."}
+
+        low = game_name.strip().lower()
+        if any(comp in low for comp in COMPETITIVE_COPILOT_ONLY):
+            mode = "copilot_only"
+        elif mode not in ("autonomous", "copilot_only"):
+            mode = "copilot_only"
+
+        self._loop_stop.clear()
+        self._loop_thread = threading.Thread(
+            target=self._loop_worker,
+            args=(game_name, mode, on_voice),
+            daemon=True,
+            name="AgnesGameLoop",
+        )
+        self._loop_thread.start()
+        return {"ok": True, "game": game_name, "mode": mode}
+
+    def stop_autonomous_loop(self, on_voice: Callable[[str], None] | None = None) -> dict[str, Any]:
+        self._init_loop_state()
+        self._loop_stop.set()
+        self._loop_state = "IDLE"
+        if on_voice:
+            on_voice("Control del juego detenido.")
+        return {"ok": True, "mensaje": "Control del juego detenido."}
+
+    def _loop_worker(
+        self,
+        game_name: str,
+        mode: str,
+        on_voice: Callable[[str], None] | None,
+    ) -> None:
+        from .vision import capturar_ventana_juego, detectar_plantilla_juego
+
+        while not self._loop_stop.is_set():
+            if self._check_kill_switch():
+                self._loop_stop.set()
+                self._loop_state = "IDLE"
+                if on_voice:
+                    on_voice("Kill-switch activado. Control del juego detenido de inmediato.")
+                break
+
+            self._loop_state = "OBSERVAR"
+            captured = capturar_ventana_juego(game_name)
+            if captured is None:
+                self._loop_state = "ESPERAR"
+                time.sleep(1.5)
+                continue
+
+            frame_jpeg, bbox = captured
+            self._loop_state = "DECIDIR"
+            tpl_hit = detectar_plantilla_juego(frame_jpeg, game_name)
+            if tpl_hit:
+                action = {
+                    "accion": "click",
+                    "x": bbox["left"] + tpl_hit["x"],
+                    "y": bbox["top"] + tpl_hit["y"],
+                    "tecla": "",
+                    "razon": f"Plantilla {tpl_hit['template']} detectada",
+                }
+            else:
+                action = self._decide_action_fallback(game_name)
+
+            self._loop_state = "ACTUAR"
+            if mode == "autonomous":
+                self._execute_action(action)
+            elif on_voice and action.get("razon"):
+                on_voice(str(action["razon"]))
+
+            self._loop_state = "ESPERAR"
+            time.sleep(random.uniform(0.15, 0.45) + 0.8)
+
+    def _decide_action_fallback(self, game_name: str) -> dict[str, Any]:
+        return {
+            "accion": "wait",
+            "x": 0,
+            "y": 0,
+            "tecla": "",
+            "razon": f"Esperando estado claro en {game_name}",
+        }
+
+    @staticmethod
+    def _execute_action(action: dict[str, Any]) -> None:
+        try:
+            import pydirectinput  # type: ignore
+        except Exception:
+            return
+
+        time.sleep(random.uniform(0.15, 0.45))
+        act = str(action.get("accion", "wait")).lower()
+        if act == "click":
+            x = int(action.get("x", 0))
+            y = int(action.get("y", 0))
+            if x > 0 or y > 0:
+                pydirectinput.click(x=x, y=y)
+        elif act == "key":
+            tecla = str(action.get("tecla", "")).strip()
+            if tecla:
+                pydirectinput.press(tecla)

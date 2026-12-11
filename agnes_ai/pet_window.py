@@ -108,6 +108,8 @@ class PetState(str, Enum):
     SLEEPING = "sleeping"
     TALKING = "talking"
     EMOTE = "emote"
+    GAMING = "gaming"
+    EXPLODE = "explode"
 
 
 class ChatBarWindow(QWidget):
@@ -385,12 +387,13 @@ class AgnesPetWindow(QWidget):
         self.dragging = False
         self.drag_offset = QPoint()
 
-        # Tiempos de inactividad / caricias
+        # Tiempos de inactividad / caricias y máquina de estados natural
         now = time.monotonic()
         self.last_interaction_ts = now
-        self.next_random_action_ts = now + random.randint(
-            self.cfg.min_action_interval_sec, self.cfg.max_action_interval_sec
-        )
+        self.next_random_action_ts = now + random.uniform(6.0, 15.0)
+        self._action_cooldown_until = 0.0
+        self._walk_until = 0.0
+        self._recent_anims: list[str] = []
         self._last_hover_pos: QPoint | None = None
         self._hover_start_ts: float | None = None
         self._hover_accum = 0.0
@@ -598,6 +601,12 @@ class AgnesPetWindow(QWidget):
                 PetState.SLEEPING: "sleep",
                 PetState.TALKING: "emote1",
                 PetState.EMOTE: random.choice(["emote1", "emote2", "emote3", "emote4"]),
+                PetState.GAMING: "gaming" if "gaming" in self.cfg.sprites else "idle",
+                PetState.EXPLODE: (
+                    "explode"
+                    if "explode" in self.cfg.sprites
+                    else ("outro" if "outro" in self.cfg.sprites else "idle")
+                ),
             }
             anim_name = anim_map[new_state]
 
@@ -617,6 +626,30 @@ class AgnesPetWindow(QWidget):
     def _on_sfx_muted(self, muted: bool) -> None:
         if muted and self._is_dancing:
             self._is_dancing = False
+
+    def on_router_processing(self, tier: int) -> None:
+        """Activa emote1/emote2 mientras el router procesa Nivel 2 o 3."""
+        if tier >= 2:
+            self.set_state(PetState.EMOTE, anim_name=random.choice(["emote1", "emote2"]), play_sfx=False)
+
+    def on_voice_playback(self, speaking: bool) -> None:
+        """Vincula la reproducción de audio de voice.py con la animación de habla."""
+        if speaking:
+            self.set_state(PetState.TALKING, play_sfx=False)
+        elif self.state == PetState.TALKING:
+            self.set_state(PetState.IDLE, play_sfx=False)
+
+    def check_inactivity_sleep(self, idle_seconds: float, threshold: float = 300.0) -> None:
+        """Pasa al sprite sleep tras 5 minutos (300s) de inactividad."""
+        if idle_seconds >= threshold and self.state not in (PetState.SLEEPING, PetState.TALKING, PetState.GAMING):
+            self.set_state(PetState.SLEEPING, anim_name="sleep", play_sfx=False)
+
+    def on_game_copilot_state(self, active: bool) -> None:
+        """Activa animación gaming en bucle durante game_copilot y regresa a idle al detenerse."""
+        if active:
+            self.set_state(PetState.GAMING, play_sfx=False)
+        elif self.state == PetState.GAMING:
+            self.set_state(PetState.IDLE, play_sfx=False)
             self.set_state(PetState.IDLE, play_sfx=False)
 
     def enterEvent(self, event) -> None:
@@ -665,12 +698,17 @@ class AgnesPetWindow(QWidget):
                 x = bounds.right() + self.render_pad - self.win_w
                 self.walk_dir = -1
                 self.set_state(PetState.WALKING, "walkL", play_sfx=False)
-            elif self.walk_target_x is not None and (
-                (self.walk_dir > 0 and x >= self.walk_target_x)
-                or (self.walk_dir < 0 and x <= self.walk_target_x)
-            ):
+            elif (
+                self.walk_target_x is not None
+                and (
+                    (self.walk_dir > 0 and x >= self.walk_target_x)
+                    or (self.walk_dir < 0 and x <= self.walk_target_x)
+                )
+            ) or (self._walk_until > 0.0 and time.monotonic() >= self._walk_until):
                 self.walk_target_x = None
+                self._walk_until = 0.0
                 self.set_state(PetState.IDLE, play_sfx=False)
+                self._action_cooldown_until = time.monotonic() + random.uniform(3.0, 7.0)
 
         x = max(bounds.left() - self.render_pad, min(x, bounds.right() + self.render_pad - self.win_w))
         y = max(bounds.top() - self.render_pad, min(y, floor_y))
@@ -741,31 +779,58 @@ class AgnesPetWindow(QWidget):
                     self.frame_idx = 0
                 else:
                     self.set_state(PetState.IDLE, play_sfx=False)
+                    self._action_cooldown_until = now + random.uniform(2.0, 4.0)
 
         self._apply_physics_and_bounds()
 
         if self.state == PetState.IDLE and not self._is_dancing:
             if now - self.last_interaction_ts >= self.cfg.sleep_time_sec:
                 self.set_state(PetState.SLEEPING)
-            elif self.cfg.allow_random_actions and now >= self.next_random_action_ts:
-                self.next_random_action_ts = now + random.randint(12, 20)
-                if random.random() < 0.45:
+            elif (
+                self.cfg.allow_random_actions
+                and now >= self.next_random_action_ts
+                and now >= self._action_cooldown_until
+            ):
+                self.next_random_action_ts = now + random.uniform(6.0, 15.0)
+                if random.random() < 0.70:
+                    # ~70% del tiempo permanece en reposo/mirando tranquilamente
+                    pass
+                elif random.random() < 0.45:
                     self.walk_dir = random.choice([-1, 1])
                     dist = random.randint(60, max(60, self.cfg.random_move_distance))
                     self.walk_target_x = self.x() + dist * self.walk_dir
+                    self._walk_until = now + random.uniform(2.0, 4.0)
                     self.set_state(PetState.WALKING)
                 else:
-                    idle_poses = [
-                        a
-                        for a in ("idle2", "wIdle", "emote1", "emote2", "emote3", "emote4")
-                        if a in self.cfg.sprites
-                    ]
-                    if idle_poses:
-                        self.set_state(PetState.EMOTE, anim_name=random.choice(idle_poses), play_sfx=True)
+                    chosen = self._pick_weighted_emote()
+                    if chosen:
+                        self.set_state(PetState.EMOTE, anim_name=chosen, play_sfx=True)
                     else:
                         self.set_state(PetState.EMOTE)
 
         self.update()
+
+    def _pick_weighted_emote(self) -> str | None:
+        """Selecciona un gesto con pesos (sutiles más frecuentes) evitando repetir los últimos."""
+        weight_map = {
+            "idle2": 4.0,
+            "wIdle": 4.0,
+            "emote1": 1.0,
+            "emote2": 1.0,
+            "emote3": 1.0,
+            "emote4": 1.0,
+        }
+        available = [a for a in weight_map if a in self.cfg.sprites]
+        if not available:
+            return None
+        recent_block = set(self._recent_anims[-2:])
+        candidates = [a for a in available if a not in recent_block] or available
+        weights = [weight_map[a] for a in candidates]
+        chosen = random.choices(candidates, weights=weights, k=1)[0]
+        self._recent_anims.append(chosen)
+        if len(self._recent_anims) > 3:
+            self._recent_anims = self._recent_anims[-3:]
+        return chosen
 
     def paintEvent(self, event) -> None:
         pix = self._current_pixmap()
@@ -847,12 +912,12 @@ class AgnesPetWindow(QWidget):
             return
         self._closing_mood = True
         self._is_dancing = False
-        for anim_candidate in ("outro", "sleep", "emote3", "emote2"):
-            if anim_candidate in self.cfg.sprites:
-                self.set_state(PetState.EMOTE, anim_name=anim_candidate, play_sfx=False)
-                break
+        self.set_state(PetState.EXPLODE, play_sfx=False)
+        self.play_sound_requested.emit("outro.wav")
         self.update()
-        QTimer.singleShot(1500, self._quit_app_completely)
+        frames = self.frames_by_anim.get(self.active_anim, [])
+        delay_ms = max(1200, len(frames) * 45) if frames else 1500
+        QTimer.singleShot(delay_ms, self._quit_app_completely)
 
     @staticmethod
     def _quit_app_completely() -> None:
