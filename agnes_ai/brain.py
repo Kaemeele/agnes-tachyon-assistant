@@ -1728,6 +1728,13 @@ class AgnesBrain:
             return self.game_copilot.analizar_turno_actual(
                 pregunta_usuario=str(args.get("consulta", ""))
             )
+        if name == "configurar_perfil_umamusume":
+            from .tools import configurar_perfil_umamusume
+            return configurar_perfil_umamusume(instruccion=str(args.get("instruccion", "")))
+        if name == "analizar_turno_umamusume":
+            return self.game_copilot.analizar_turno_umamusume(
+                modo_ejecucion=str(args.get("modo_ejecucion", "recomendar"))
+            )
         if name == "guardar_estrategia_juego":
             return self.game_copilot.aprender_estrategia_juego(
                 juego=str(args.get("juego", "")),
@@ -1875,6 +1882,7 @@ class AgnesBrain:
             (("git", "commit", "diff", "status", "repositorio", "repo"), {"git_repo", "revisar_git_diff"}),
             (("busca", "buscar", "web", "google", "internet"), {"buscar_web"}),
             (("juega", "jugar", "detén", "deten", "modo jugador"), {"iniciar_modo_jugador", "detener_modo_jugador"}),
+            (("umamusume", "uma musume", "caballo", "entrenar", "carrera", "pretty derby", "oguri", "tachyon", "spark", "padre"), {"configurar_perfil_umamusume", "analizar_turno_umamusume", "analizar_pantalla_juego"}),
         )
         for cues, names in rules:
             if any(c in low for c in cues):

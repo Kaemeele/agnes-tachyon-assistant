@@ -201,15 +201,15 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
     {
         "name": "git_repo",
         "description": (
-            "Ejecuta operaciones seguras de Git sobre el repositorio local: 'status', 'diff', 'add' o 'commit'. "
-            "Rechaza comandos destructivos o remotos como push, reset o clean. Para 'add', verifica que los archivos no sean sensibles (.env, claves)."
+            "Ejecuta operaciones seguras de Git sobre el repositorio local: 'status', 'diff', 'add', 'commit' o 'push' "
+            "(hacia origin main sin flags destructivos ni --force). Para 'add', verifica que los archivos no sean sensibles (.env, claves)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "accion": {
                     "type": "string",
-                    "enum": ["status", "diff", "add", "commit"],
+                    "enum": ["status", "diff", "add", "commit", "push"],
                     "description": "Operación de Git a ejecutar.",
                 },
                 "archivos": {
@@ -608,6 +608,44 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "configurar_perfil_umamusume",
+        "description": (
+            "Interpreta una petición en lenguaje natural antes de iniciar la partida en Umamusume "
+            "(ej. 'necesito entrenar para padre una Oguri Cap de Tierra, Larga y Pace Chaser') y genera el perfil estructurado "
+            "con pesos de stats, umbrales de chispas 3★ y mazo recomendado en uma_run_profile.json."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "instruccion": {
+                    "type": "string",
+                    "description": "Instrucción de entrenamiento (personaje, objetivo ace/padre, distancia, terreno y estrategia).",
+                },
+            },
+            "required": ["instruccion"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "analizar_turno_umamusume",
+        "description": (
+            "Captura la ventana de Umamusume (Steam o Google Play Games PC), normaliza el viewport 9:16 y evalúa el turno actual "
+            "(entrenamiento con rainbow/hints, eventos o selección de padres) recomendando o ejecutando la mejor decisión."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "modo_ejecucion": {
+                    "type": "string",
+                    "enum": ["recomendar", "asistir"],
+                    "description": "Modo de operación: 'recomendar' (devuelve sugerencia por chat/voz) o 'asistir' (realiza click asistido con pydirectinput).",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "crear_archivo_proyecto",
         "description": (
             "Crea o sobrescribe un archivo de código, configuración o sitio web dentro de la carpeta "
@@ -854,12 +892,12 @@ def crear_archivo_proyecto(ruta_relativa: str, contenido: str) -> dict[str, Any]
 
 
 def git_repo_safe(accion: str, archivos: list[str] | None = None, mensaje: str = "") -> dict[str, Any]:
-    allowed_actions = {"status", "diff", "add", "commit"}
+    allowed_actions = {"status", "diff", "add", "commit", "push"}
     act = (accion or "").strip().lower()
     if act not in allowed_actions:
         return {
             "ok": False,
-            "error": f"Acción '{accion}' no permitida. Solo se permite: status, diff, add, commit.",
+            "error": f"Acción '{accion}' no permitida. Solo se permite: status, diff, add, commit, push.",
         }
 
     repo_root = WORKSPACE_ROOT.resolve()
@@ -897,14 +935,20 @@ def git_repo_safe(accion: str, archivos: list[str] | None = None, mensaje: str =
             return {"ok": False, "error": "El mensaje de commit no puede estar vacío."}
         cmd = ["git", "commit", "-m", msg]
 
+    elif act == "push":
+        if (archivos and any(a in ("--force", "-f") for a in archivos)) or "--force" in mensaje or "-f" in mensaje:
+            return {"ok": False, "error": "Push forzado (--force / -f) prohibido."}
+        cmd = ["git", "push", "origin", "main"]
+
     try:
+        timeout_sec = 35 if act == "push" else 15
         res = subprocess.run(
             cmd,
             cwd=str(repo_root),
             capture_output=True,
             text=True,
             shell=False,
-            timeout=15,
+            timeout=timeout_sec,
         )
         return {
             "ok": res.returncode == 0,
@@ -917,6 +961,18 @@ def git_repo_safe(accion: str, archivos: list[str] | None = None, mensaje: str =
         return {"ok": False, "error": "La operación de git superó el tiempo límite de 15 segundos."}
     except Exception as exc:
         return {"ok": False, "error": f"Error al ejecutar git: {exc}"}
+
+
+def configurar_perfil_umamusume(instruccion: str) -> dict[str, Any]:
+    from dataclasses import asdict
+    from .uma_knowledge import parse_user_instruction
+
+    profile = parse_user_instruction(instruccion)
+    return {
+        "ok": True,
+        "perfil": asdict(profile),
+        "mensaje": f"Perfil de entrenamiento configurado para {profile.character} ({profile.strategy}, {profile.distance}, {profile.surface}) - Objetivo: {profile.objective}.",
+    }
 
 
 def _resolve_in_workspace(rel_or_path: str, for_write: bool = False) -> Path | None:

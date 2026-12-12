@@ -13,6 +13,13 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from google.genai import types as genai_types
 
+from .uma_knowledge import UmaRunProfile, load_run_profile, parse_user_instruction
+from .vision import (
+    analyze_umamusume_screen,
+    canonical_to_screen_coords,
+    capturar_ventana_juego,
+)
+
 if TYPE_CHECKING:
     from .brain import AgnesBrain
 
@@ -40,6 +47,7 @@ class GameCopilot:
 
     def __init__(self, brain: AgnesBrain) -> None:
         self.brain = brain
+        self.uma_engine = UmaCopilotEngine(brain=brain)
 
     @staticmethod
     def normalizar_nombre_juego(titulo_ventana: str) -> str:
@@ -279,3 +287,175 @@ class GameCopilot:
             tecla = str(action.get("tecla", "")).strip()
             if tecla:
                 pydirectinput.press(tecla)
+
+    def analizar_turno_umamusume(self, modo_ejecucion: str = "recomendar") -> dict[str, Any]:
+        return self.uma_engine.decide_turn(modo_ejecucion=modo_ejecucion)
+
+
+class UmaCopilotEngine:
+    def __init__(self, brain: AgnesBrain | None = None) -> None:
+        self.brain = brain
+
+    @staticmethod
+    def _check_kill_switch() -> bool:
+        if ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000:
+            return True
+        pt = ctypes.wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            if pt.x <= 2 and pt.y <= 2:
+                return True
+        return False
+
+    def get_profile(self) -> UmaRunProfile:
+        return load_run_profile() or parse_user_instruction("entrenar una Agnes Tachyon de Pasto, Media y Pace Chaser")
+
+    def score_training_slots(
+        self,
+        slots: list[dict[str, Any]],
+        energy_pct: float,
+        mood: str,
+        profile: UmaRunProfile,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        weights = profile.stat_weights
+        scored: list[dict[str, Any]] = []
+
+        for slot in slots:
+            stat = str(slot.get("stat", "speed")).lower()
+            w = float(weights.get(stat, 0.5))
+            score = w * 100.0
+
+            if slot.get("is_rainbow"):
+                score += 140.0 * w
+            if slot.get("has_hint"):
+                score += 35.0
+            if slot.get("high_risk"):
+                score -= 190.0
+
+            if energy_pct < 0.35:
+                if stat == "wit":
+                    score += 55.0
+                else:
+                    score -= 75.0
+
+            slot_res = dict(slot)
+            slot_res["score"] = round(score, 1)
+            scored.append(slot_res)
+
+        scored.sort(key=lambda s: s["score"], reverse=True)
+        best = scored[0] if scored else None
+        return best, scored
+
+    def decide_turn(
+        self,
+        modo_ejecucion: str = "recomendar",
+    ) -> dict[str, Any]:
+        captured = capturar_ventana_juego("umamusume")
+        if captured is None:
+            return {
+                "ok": False,
+                "error": "No se encontró la ventana de Umamusume abierta (Steam o Google Play Games PC).",
+            }
+
+        frame_jpeg, bbox = captured
+        analysis = analyze_umamusume_screen(frame_jpeg)
+        if not analysis.get("ok"):
+            return analysis
+
+        profile = self.get_profile()
+        screen_type = analysis.get("screen_type", "training")
+        energy_pct = float(analysis.get("energy_pct", 0.5))
+        mood = str(analysis.get("mood", "Normal"))
+        viewport_meta = analysis.get("viewport", {})
+
+        action_type = "none"
+        target_stat = ""
+        target_canonical = (270, 480)
+        reason = ""
+
+        if screen_type == "parent_select":
+            affinity = analysis.get("affinity_symbol", "▲")
+            if affinity == "◎":
+                reason = "Afinidad óptima ◎ detectada para herencia y sparks de 3★. Selección lista para confirmar."
+            elif affinity == "○":
+                reason = "Afinidad aceptable ○ detectada. Para maximizar sparks (3★) se sugiere verificar abuelos compatibles para alcanzar ◎."
+            else:
+                reason = "Afinidad baja ▲ detectada. Se recomienda cambiar los padres/abuelos para alcanzar al menos ○ o ◎."
+            action_type = "parent_recommendation"
+
+        elif screen_type == "event_dialog":
+            choices = analysis.get("event_choices", [])
+            choice_count = len(choices)
+            if choice_count == 2:
+                chosen_idx = 2 if energy_pct < 0.55 else 1
+            else:
+                chosen_idx = 1 if energy_pct >= 0.50 else (2 if choice_count >= 2 else 1)
+
+            selected = next((c for c in choices if c.get("choice_index") == chosen_idx), choices[0] if choices else None)
+            if selected:
+                target_canonical = selected.get("click_canonical", (270, 550))
+            reason = f"Evento de {choice_count} opciones: se recomienda la Opción {chosen_idx} " + (
+                "(recuperación de energía)" if chosen_idx == 2 and energy_pct < 0.55 else "(maximización de estadísticas del perfil)."
+            )
+            action_type = "event_choice"
+
+        else:
+            slots = analysis.get("training_slots", [])
+            best_slot, scored_slots = self.score_training_slots(slots, energy_pct, mood, profile)
+
+            needs_rest = energy_pct < 0.28 and not any(s.get("is_rainbow") for s in slots)
+            if needs_rest:
+                action_type = "rest"
+                target_canonical = (90, 835)
+                reason = f"Energía crítica ({int(energy_pct * 100)}%): descansar para recargar antes de la siguiente fase."
+            elif best_slot:
+                action_type = "train"
+                target_stat = best_slot["stat"].upper()
+                target_canonical = best_slot.get("click_canonical", (270, 795))
+                tags = []
+                if best_slot.get("is_rainbow"):
+                    tags.append("Rainbow Training")
+                if best_slot.get("has_hint"):
+                    tags.append("Skill Hint (!)")
+                tag_str = f" [{', '.join(tags)}]" if tags else ""
+                reason = f"Entrenamiento óptimo en {target_stat}{tag_str} (Score: {best_slot['score']}) alineado al perfil {profile.character} ({profile.strategy})."
+
+        screen_x, screen_y = canonical_to_screen_coords(
+            target_canonical[0], target_canonical[1], viewport_meta, bbox
+        )
+
+        executed = False
+        if modo_ejecucion == "asistir":
+            if self._check_kill_switch():
+                return {
+                    "ok": True,
+                    "modo": modo_ejecucion,
+                    "ejecutado": False,
+                    "kill_switch": True,
+                    "motivo": "Kill-switch activado (F12 o esquina superior). Acción cancelada.",
+                }
+            try:
+                import pydirectinput  # type: ignore
+                time.sleep(random.uniform(0.15, 0.35))
+                pydirectinput.click(x=screen_x, y=screen_y)
+                executed = True
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "pantalla": screen_type,
+            "modo": modo_ejecucion,
+            "ejecutado": executed,
+            "accion": action_type,
+            "stat_objetivo": target_stat,
+            "energia_pct": int(energy_pct * 100),
+            "animo": mood,
+            "coordenadas_click": {"x": screen_x, "y": screen_y},
+            "recomendacion": reason,
+            "perfil_activo": {
+                "character": profile.character,
+                "strategy": profile.strategy,
+                "objective": profile.objective,
+                "deck": profile.deck_archetype,
+            },
+        }

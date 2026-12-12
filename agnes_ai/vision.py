@@ -189,11 +189,18 @@ def capturar_ventana_juego(game_title: str) -> tuple[bytes, dict[str, int]] | No
     if not q:
         return None
 
+    uma_aliases = ("umamusume", "uma musume", "pretty derby", "google play games")
+    is_uma = any(a in q for a in ("umamusume", "uma musume", "pretty derby"))
+
     target_win = None
     for win in gw.getAllWindows():
         if not _is_valid_main_window(win):
             continue
-        if q in str(getattr(win, "title", "")).lower():
+        title = str(getattr(win, "title", "")).lower()
+        if is_uma and any(a in title for a in uma_aliases):
+            target_win = win
+            break
+        if q in title:
             target_win = win
             break
 
@@ -257,3 +264,256 @@ def detectar_plantilla_juego(
                 "y": int(max_loc[1] + th // 2),
             }
     return None
+
+
+CANONICAL_VIEWPORT_SIZE = (540, 960)
+
+
+def normalize_umamusume_viewport(frame_bgr: Any) -> tuple[Any, dict[str, Any]]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    h, w = frame_bgr.shape[:2]
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    row_means = np.mean(gray, axis=1)
+    col_means = np.mean(gray, axis=0)
+
+    valid_rows = np.where(row_means > 10)[0]
+    valid_cols = np.where(col_means > 10)[0]
+
+    top = int(valid_rows[0]) if len(valid_rows) else 0
+    bottom = int(valid_rows[-1] + 1) if len(valid_rows) else h
+    left = int(valid_cols[0]) if len(valid_cols) else 0
+    right = int(valid_cols[-1] + 1) if len(valid_cols) else w
+
+    content_w = max(1, right - left)
+    content_h = max(1, bottom - top)
+
+    if content_w > content_h:
+        target_w = int(content_h * (9.0 / 16.0))
+        extra_x = max(0, (content_w - target_w) // 2)
+        final_left = left + extra_x
+        final_top = top
+        final_w = min(target_w, content_w)
+        final_h = content_h
+    else:
+        final_left = left
+        final_top = top
+        final_w = content_w
+        final_h = content_h
+
+    cropped = frame_bgr[final_top : final_top + final_h, final_left : final_left + final_w]
+    if cropped.size == 0:
+        cropped = frame_bgr
+        final_left, final_top, final_w, final_h = 0, 0, w, h
+
+    canonical = cv2.resize(cropped, CANONICAL_VIEWPORT_SIZE, interpolation=cv2.INTER_LINEAR)
+    meta = {
+        "original_width": w,
+        "original_height": h,
+        "crop_offset_x": final_left,
+        "crop_offset_y": final_top,
+        "target_width": final_w,
+        "target_height": final_h,
+    }
+    return canonical, meta
+
+
+def canonical_to_screen_coords(
+    cx: int,
+    cy: int,
+    meta: dict[str, Any],
+    window_bbox: dict[str, int] | None = None,
+) -> tuple[int, int]:
+    scale_x = float(meta.get("target_width", 540)) / 540.0
+    scale_y = float(meta.get("target_height", 960)) / 960.0
+    crop_x = int(cx * scale_x) + int(meta.get("crop_offset_x", 0))
+    crop_y = int(cy * scale_y) + int(meta.get("crop_offset_y", 0))
+
+    w_left = int(meta.get("window_left", 0))
+    w_top = int(meta.get("window_top", 0))
+    if window_bbox is not None:
+        w_left = int(window_bbox.get("left", w_left))
+        w_top = int(window_bbox.get("top", w_top))
+
+    return w_left + crop_x, w_top + crop_y
+
+
+def detect_energy_level(canonical_frame: Any) -> float:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    header = canonical_frame[50:85, 110:430]
+    hsv = cv2.cvtColor(header, cv2.COLOR_BGR2HSV)
+    mask = (
+        cv2.inRange(hsv, (35, 60, 60), (85, 255, 255))
+        + cv2.inRange(hsv, (18, 80, 80), (35, 255, 255))
+        + cv2.inRange(hsv, (0, 80, 80), (15, 255, 255))
+        + cv2.inRange(hsv, (170, 80, 80), (180, 255, 255))
+    )
+    col_sums = np.sum(mask > 0, axis=0)
+    filled = int(np.sum(col_sums > 0))
+    total_w = header.shape[1]
+    if total_w <= 0:
+        return 0.5
+    return max(0.0, min(1.0, round(filled / float(total_w), 2)))
+
+
+def detect_mood_state(canonical_frame: Any) -> str:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    mood_roi = canonical_frame[40:95, 435:525]
+    hsv = cv2.cvtColor(mood_roi, cv2.COLOR_BGR2HSV)
+    counts = {
+        "Great": int(np.sum(cv2.inRange(hsv, (140, 90, 90), (170, 255, 255)) > 0)),
+        "Good": int(np.sum(cv2.inRange(hsv, (8, 90, 90), (24, 255, 255)) > 0)),
+        "Normal": int(np.sum(cv2.inRange(hsv, (25, 70, 70), (38, 255, 255)) > 0)),
+        "Bad": int(np.sum(cv2.inRange(hsv, (100, 70, 70), (130, 255, 255)) > 0)),
+        "Awful": int(np.sum(cv2.inRange(hsv, (130, 50, 40), (155, 255, 180)) > 0)),
+    }
+    best_mood, max_val = max(counts.items(), key=lambda item: item[1])
+    return best_mood if max_val > 60 else "Normal"
+
+
+def detect_training_slots(canonical_frame: Any) -> list[dict[str, Any]]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    slot_defs = [
+        ("speed", 15, 115),
+        ("stamina", 120, 220),
+        ("power", 225, 325),
+        ("guts", 330, 430),
+        ("wit", 435, 535),
+    ]
+    results: list[dict[str, Any]] = []
+
+    for idx, (stat, x1, x2) in enumerate(slot_defs):
+        roi = canonical_frame[715:875, x1:x2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+
+        mask_gold = cv2.inRange(hsv, (15, 130, 150), (35, 255, 255))
+        mask_cyan = cv2.inRange(hsv, (80, 120, 160), (105, 255, 255))
+        is_rainbow = bool((np.sum(mask_gold > 0) + np.sum(mask_cyan > 0)) > 75)
+
+        hint_roi = canonical_frame[690:740, max(0, x2 - 40) : min(540, x2 + 10)]
+        hsv_hint = cv2.cvtColor(hint_roi, cv2.COLOR_BGR2HSV)
+        mask_red = cv2.inRange(hsv_hint, (0, 130, 120), (10, 255, 255)) + cv2.inRange(hsv_hint, (170, 130, 120), (180, 255, 255))
+        has_hint = bool(np.sum(mask_red > 0) > 25)
+
+        risk_roi = canonical_frame[835:875, x1:x2]
+        hsv_risk = cv2.cvtColor(risk_roi, cv2.COLOR_BGR2HSV)
+        mask_risk = cv2.inRange(hsv_risk, (0, 120, 120), (12, 255, 255)) + cv2.inRange(hsv_risk, (170, 120, 120), (180, 255, 255))
+        high_risk = bool(np.sum(mask_risk > 0) > 30)
+
+        results.append({
+            "slot_index": idx,
+            "stat": stat,
+            "is_rainbow": is_rainbow,
+            "has_hint": has_hint,
+            "high_risk": high_risk,
+            "click_canonical": (int((x1 + x2) // 2), 795),
+        })
+
+    return results
+
+
+def detect_affinity_symbol(canonical_frame: Any) -> str:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    center_roi = canonical_frame[250:700, 50:490]
+    gray = cv2.cvtColor(center_roi, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    contours, hierarchy = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+
+    if hierarchy is not None:
+        for idx, h in enumerate(hierarchy[0]):
+            if h[2] != -1:
+                child_idx = h[2]
+                area_parent = cv2.contourArea(contours[idx])
+                area_child = cv2.contourArea(contours[child_idx])
+                if 200 < area_parent < 12000 and area_child > 50:
+                    return "◎"
+
+    circles = cv2.HoughCircles(
+        blurred,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=40,
+        param1=50,
+        param2=30,
+        minRadius=15,
+        maxRadius=80,
+    )
+    if circles is not None and len(circles[0]) > 0:
+        return "○"
+
+    return "▲"
+
+
+def detect_event_dialog_choices(canonical_frame: Any) -> list[dict[str, Any]]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    dialog_roi = canonical_frame[440:700, 40:500]
+    hsv = cv2.cvtColor(dialog_roi, cv2.COLOR_BGR2HSV)
+    mask_btn = cv2.inRange(hsv, (35, 30, 100), (90, 255, 255)) + cv2.inRange(hsv, (0, 0, 180), (180, 40, 255))
+    contours, _ = cv2.findContours(mask_btn, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    choices: list[dict[str, Any]] = []
+    for cnt in sorted(contours, key=lambda c: cv2.boundingRect(c)[1]):
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w > 200 and 35 < h < 85:
+            center_x = 40 + x + w // 2
+            center_y = 440 + y + h // 2
+            choices.append({
+                "choice_index": len(choices) + 1,
+                "click_canonical": (center_x, center_y),
+                "bbox_canonical": (40 + x, 440 + y, w, h),
+            })
+
+    return choices
+
+
+def analyze_umamusume_screen(frame_jpeg_or_bgr: Any) -> dict[str, Any]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    if isinstance(frame_jpeg_or_bgr, bytes):
+        arr = np.frombuffer(frame_jpeg_or_bgr, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    else:
+        frame = frame_jpeg_or_bgr
+
+    if frame is None:
+        return {"ok": False, "error": "Frame de imagen inválido."}
+
+    canonical, meta = normalize_umamusume_viewport(frame)
+    energy = detect_energy_level(canonical)
+    mood = detect_mood_state(canonical)
+    slots = detect_training_slots(canonical)
+    events = detect_event_dialog_choices(canonical)
+    affinity = detect_affinity_symbol(canonical)
+
+    if events:
+        screen_type = "event_dialog"
+    elif any(s["is_rainbow"] or s["has_hint"] for s in slots):
+        screen_type = "training"
+    elif affinity in ("◎", "○"):
+        screen_type = "parent_select"
+    else:
+        screen_type = "training"
+
+    return {
+        "ok": True,
+        "screen_type": screen_type,
+        "viewport": meta,
+        "energy_pct": energy,
+        "mood": mood,
+        "training_slots": slots,
+        "event_choices": events,
+        "affinity_symbol": affinity,
+    }
