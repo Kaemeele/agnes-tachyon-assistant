@@ -371,16 +371,50 @@ class UmaCopilotEngine:
         target_stat = ""
         target_canonical = (270, 480)
         reason = ""
+        clicks_sequence: list[tuple[int, int]] = []
 
-        if screen_type == "parent_select":
+        if screen_type == "career_resume_dialog":
+            target_canonical = (365, 645)
+            action_type = "resume_career"
+            reason = "Modal de carrera pendiente detectado: pulsando el botón de aceptar/reanudar para continuar la run abierta."
+
+        elif screen_type == "skill_acquire":
+            skill_rows = analysis.get("skill_rows", [])
+            gold_skills = [s for s in skill_rows if s.get("is_gold") and s.get("available")]
+            other_skills = [s for s in skill_rows if not s.get("is_gold") and s.get("available")]
+            selected_candidates = gold_skills + other_skills
+
+            for cand in selected_candidates[:3]:
+                clicks_sequence.append(cand.get("click_canonical", (455, cand.get("y", 300))))
+            confirm_pos = (270, 885)
+            clicks_sequence.append(confirm_pos)
+
+            target_canonical = confirm_pos
+            action_type = "acquire_skills"
+            reason = (
+                f"Pantalla de adquisición de habilidades detectada: seleccionando skills compatibles con {profile.character} "
+                f"({profile.strategy}) [{len(gold_skills)} doradas priorizadas] y confirmando compra."
+            )
+
+        elif screen_type == "home_hub":
+            target_canonical = (315, 715)
+            action_type = "career_start"
+            reason = "Pantalla principal (Home) detectada: pulsando el botón verde CAREER para iniciar el flujo de crianza y preparación."
+
+        elif screen_type == "support_deck":
+            target_canonical = (420, 910)
+            action_type = "confirm_deck"
+            reason = f"Pantalla de mazo de soporte detectada: arquetipo recomendado para {profile.character} ({profile.strategy}) es '{profile.deck_archetype}'. Pulsando confirmar."
+
+        elif screen_type == "parent_select":
             affinity = analysis.get("affinity_symbol", "▲")
-            if affinity == "◎":
-                reason = "Afinidad óptima ◎ detectada para herencia y sparks de 3★. Selección lista para confirmar."
-            elif affinity == "○":
-                reason = "Afinidad aceptable ○ detectada. Para maximizar sparks (3★) se sugiere verificar abuelos compatibles para alcanzar ◎."
+            target_canonical = (420, 910)
+            if affinity in ("◎", "○"):
+                reason = f"Selección de padres con afinidad estimada {affinity}. Priorizando combinación de alta herencia para sparks 3★ y confirmando."
+                action_type = "confirm_parents"
             else:
-                reason = "Afinidad baja ▲ detectada. Se recomienda cambiar los padres/abuelos para alcanzar al menos ○ o ◎."
-            action_type = "parent_recommendation"
+                reason = "Selección de padres detectada. Confirmando configuración seleccionada para avanzar al inicio de carrera."
+                action_type = "confirm_parents"
 
         elif screen_type == "event_dialog":
             choices = analysis.get("event_choices", [])
@@ -435,9 +469,18 @@ class UmaCopilotEngine:
                 }
             try:
                 import pydirectinput  # type: ignore
-                time.sleep(random.uniform(0.15, 0.35))
-                pydirectinput.click(x=screen_x, y=screen_y)
-                executed = True
+                if action_type == "acquire_skills" and clicks_sequence:
+                    for c_pos in clicks_sequence:
+                        if self._check_kill_switch():
+                            break
+                        sx, sy = canonical_to_screen_coords(c_pos[0], c_pos[1], viewport_meta, bbox)
+                        pydirectinput.click(x=sx, y=sy)
+                        time.sleep(random.uniform(0.25, 0.45))
+                    executed = True
+                else:
+                    time.sleep(random.uniform(0.15, 0.35))
+                    pydirectinput.click(x=screen_x, y=screen_y)
+                    executed = True
             except Exception:
                 pass
 

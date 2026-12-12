@@ -675,6 +675,15 @@ class AgnesBrain:
     def _buscar_en_proyectos(self, consulta: str) -> dict[str, Any]:
         return self.rag.search(consulta)
 
+    @staticmethod
+    def _is_umamusume_query(text: str) -> bool:
+        low = text.lower()
+        cues = (
+            "umamusume", "uma musume", "oguri", "tachyon", "career",
+            "entrenar", "pace chaser", "spark", "padre", "pretty derby",
+        )
+        return any(c in low for c in cues)
+
     def _build_system_prompt(self, user_message: str = "") -> str:
         lessons = None
         if user_message and (
@@ -684,7 +693,17 @@ class AgnesBrain:
             lessons = self.memory.buscar_lecciones(
                 f"{user_message} preferencias musica", limit=3
             )
-        return build_system_prompt(lessons=lessons)
+        prompt = build_system_prompt(lessons=lessons)
+        if user_message and self._is_umamusume_query(user_message):
+            prompt += (
+                "\n\n[DIRECTIVA OBLIGATORIA DE COPILOTO UMAMUSUME]\n"
+                "El usuario está jugando al videojuego 'Umamusume: Pretty Derby'. NUNCA inventes rutinas, cuidados ni consejos ecuestres o de caballos de la vida real.\n"
+                "Cuando el usuario pida entrenar, criar o preparar una carrera/padre para Umamusume:\n"
+                "1. Si aún no está configurado el perfil de la carrera o cambian las especificaciones, invoca la herramienta `configurar_perfil_umamusume` con la instrucción del usuario.\n"
+                "2. Para capturar la pantalla del juego (Steam o Google Play Games PC) y decidir/ejecutar la acción, invoca `analizar_turno_umamusume(modo_ejecucion=\"asistir\")` (o 'recomendar' si solo pide consejo).\n"
+                "3. Responde de forma concisa con los datos del juego (estadísticas, afinidad, opciones de eventos) y las acciones ejecutadas."
+            )
+        return prompt
 
     @staticmethod
     def _is_preference_query(text: str) -> bool:
@@ -1732,8 +1751,9 @@ class AgnesBrain:
             from .tools import configurar_perfil_umamusume
             return configurar_perfil_umamusume(instruccion=str(args.get("instruccion", "")))
         if name == "analizar_turno_umamusume":
+            modo = str(args.get("modo_ejecucion") or args.get("modo") or "recomendar")
             return self.game_copilot.analizar_turno_umamusume(
-                modo_ejecucion=str(args.get("modo_ejecucion", "recomendar"))
+                modo_ejecucion=modo
             )
         if name == "guardar_estrategia_juego":
             return self.game_copilot.aprender_estrategia_juego(
@@ -1780,6 +1800,8 @@ class AgnesBrain:
             "reproduce", "git", "código", "codigo", "programa", "script",
             "proyecto", "herramienta", "automatiza", "bot", "app",
             "ventana", "portapapeles", "captura", "observador", "juego",
+            "umamusume", "uma musume", "oguri", "tachyon", "career",
+            "entrenar", "pace chaser", "spark", "padre",
         )
         return any(k in low for k in keywords)
 
@@ -1882,7 +1904,7 @@ class AgnesBrain:
             (("git", "commit", "diff", "status", "repositorio", "repo"), {"git_repo", "revisar_git_diff"}),
             (("busca", "buscar", "web", "google", "internet"), {"buscar_web"}),
             (("juega", "jugar", "detén", "deten", "modo jugador"), {"iniciar_modo_jugador", "detener_modo_jugador"}),
-            (("umamusume", "uma musume", "caballo", "entrenar", "carrera", "pretty derby", "oguri", "tachyon", "spark", "padre"), {"configurar_perfil_umamusume", "analizar_turno_umamusume", "analizar_pantalla_juego"}),
+            (("umamusume", "uma musume", "caballo", "entrenar", "carrera", "pretty derby", "oguri", "tachyon", "spark", "padre", "pace chaser", "career"), {"configurar_perfil_umamusume", "analizar_turno_umamusume", "analizar_pantalla_juego"}),
         )
         for cues, names in rules:
             if any(c in low for c in cues):
@@ -2148,6 +2170,8 @@ class AgnesBrain:
             "buscar", "busca", "crear", "crea", "archivo", "comando",
             "pantalla", "youtube", "reproducir", "reproduce", "git",
             "blender", "capturar", "captura", "leer", "lee", "pon ",
+            "umamusume", "uma musume", "oguri", "tachyon", "career",
+            "entrenar", "pace chaser", "spark", "padre",
         )
         return not any(cue in low for cue in action_cues)
 
@@ -2208,8 +2232,18 @@ class AgnesBrain:
                 draft: str | None = None
                 actor_provider = ""
                 is_technical = self._is_complex_technical_query(user_message)
+                is_uma = self._is_umamusume_query(user_message)
                 route_decision: RouteDecision | None = None
                 is_news = self._needs_direct_web_search(user_message) or ModelRouter.is_news_query(user_message)
+
+                if is_uma and self.gemini_client:
+                    if on_chat_notice:
+                        on_chat_notice("Analizando estado de Umamusume con copiloto...")
+                    try:
+                        draft = self._ask_gemini(user_message, max_turns=3)
+                        actor_provider = "gemini"
+                    except Exception as exc:
+                        errors.append(f"Gemini-Uma[{self.gemini_model}]: {exc}")
                 if not is_technical and is_news and self.router.gemini_web_grounding_enabled:
                     if on_chat_notice:
                         on_chat_notice(ModelRouter.NOTICE_WEB)

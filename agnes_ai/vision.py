@@ -189,20 +189,46 @@ def capturar_ventana_juego(game_title: str) -> tuple[bytes, dict[str, int]] | No
     if not q:
         return None
 
-    uma_aliases = ("umamusume", "uma musume", "pretty derby", "google play games")
+    uma_aliases = ("umamusume", "uma musume", "pretty derby", "honchky", "google play games")
     is_uma = any(a in q for a in ("umamusume", "uma musume", "pretty derby"))
 
     target_win = None
-    for win in gw.getAllWindows():
-        if not _is_valid_main_window(win):
-            continue
-        title = str(getattr(win, "title", "")).lower()
-        if is_uma and any(a in title for a in uma_aliases):
-            target_win = win
-            break
-        if q in title:
-            target_win = win
-            break
+    try:
+        active = gw.getActiveWindow()
+        if _is_valid_main_window(active):
+            act_title = str(getattr(active, "title", "")).lower()
+            if is_uma and any(a in act_title for a in uma_aliases):
+                target_win = active
+            elif q in act_title:
+                target_win = active
+    except Exception:
+        active = None
+
+    if target_win is None:
+        all_windows = gw.getAllWindows()
+        if is_uma:
+            for win in all_windows:
+                if not _is_valid_main_window(win):
+                    continue
+                w_title = str(getattr(win, "title", "")).lower()
+                if "honchky" in w_title or "pretty derby" in w_title or "umamusume" in w_title:
+                    target_win = win
+                    break
+            if target_win is None:
+                for win in all_windows:
+                    if not _is_valid_main_window(win):
+                        continue
+                    w_title = str(getattr(win, "title", "")).lower()
+                    if "google play games" in w_title:
+                        target_win = win
+                        break
+        else:
+            for win in all_windows:
+                if not _is_valid_main_window(win):
+                    continue
+                if q in str(getattr(win, "title", "")).lower():
+                    target_win = win
+                    break
 
     if target_win is None:
         return None
@@ -478,6 +504,88 @@ def detect_event_dialog_choices(canonical_frame: Any) -> list[dict[str, Any]]:
     return choices
 
 
+def detect_skill_rows(canonical_frame: Any) -> list[dict[str, Any]]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    hsv = cv2.cvtColor(canonical_frame, cv2.COLOR_BGR2HSV)
+    skills: list[dict[str, Any]] = []
+    y_starts = [240, 325, 410, 495, 580, 665, 750]
+
+    for idx, y in enumerate(y_starts):
+        if y + 60 > 840:
+            break
+        row_hsv = hsv[y:y+60, 40:500]
+        icon_roi = row_hsv[:, 10:80]
+        gold_mask = cv2.inRange(icon_roi, (15, 110, 130), (34, 255, 255))
+        is_gold = bool(np.sum(gold_mask > 0) > 100)
+
+        btn_area = row_hsv[:, 380:450]
+        has_btn = bool(np.mean(btn_area[:, :, 2]) > 90)
+
+        skills.append({
+            "index": idx + 1,
+            "y": y + 30,
+            "click_canonical": (455, y + 30),
+            "is_gold": is_gold,
+            "available": has_btn,
+        })
+
+    return skills
+
+
+def detect_screen_state(
+    canonical_frame: Any,
+    slots: list[dict[str, Any]] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    affinity: str | None = None,
+) -> str:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    hsv = cv2.cvtColor(canonical_frame, cv2.COLOR_BGR2HSV)
+
+    resume_btn_roi = hsv[615:675, 290:440]
+    mask_resume = cv2.inRange(resume_btn_roi, (35, 70, 70), (85, 255, 255))
+    modal_center = canonical_frame[420:580, 100:440]
+    if np.sum(mask_resume > 0) > 300 and np.mean(modal_center) > 130:
+        return "career_resume_dialog"
+
+    skill_btn_roi = hsv[855:925, 170:370]
+    mask_skill_btn = cv2.inRange(skill_btn_roi, (35, 70, 70), (85, 255, 255))
+    rest_btn_roi = hsv[800:870, 40:140]
+    mask_rest = cv2.inRange(rest_btn_roi, (35, 70, 70), (85, 255, 255))
+    if np.sum(mask_skill_btn > 0) > 400 and np.sum(mask_rest > 0) < 150:
+        return "skill_acquire"
+
+    career_roi = hsv[670:760, 220:420]
+    mask_green_career = cv2.inRange(career_roi, (35, 70, 70), (85, 255, 255))
+    if np.sum(mask_green_career > 0) > 400:
+        return "home_hub"
+
+    evs = events if events is not None else detect_event_dialog_choices(canonical_frame)
+    if evs:
+        return "event_dialog"
+
+    sls = slots if slots is not None else detect_training_slots(canonical_frame)
+    if any(s.get("is_rainbow") or s.get("has_hint") for s in sls):
+        return "training"
+
+    aff = affinity if affinity is not None else detect_affinity_symbol(canonical_frame)
+    if aff in ("◎", "○"):
+        return "parent_select"
+
+    cards_roi = canonical_frame[280:600, 30:510]
+    gray_cards = cv2.cvtColor(cards_roi, cv2.COLOR_BGR2GRAY)
+    edges_cards = cv2.Canny(gray_cards, 50, 150)
+    btn_roi = hsv[880:940, 320:510]
+    mask_confirm = cv2.inRange(btn_roi, (15, 90, 90), (85, 255, 255))
+    if np.sum(edges_cards > 0) > 3000 and np.sum(mask_confirm > 0) > 150:
+        return "support_deck"
+
+    return "training"
+
+
 def analyze_umamusume_screen(frame_jpeg_or_bgr: Any) -> dict[str, Any]:
     import cv2  # type: ignore
     import numpy as np  # type: ignore
@@ -497,15 +605,8 @@ def analyze_umamusume_screen(frame_jpeg_or_bgr: Any) -> dict[str, Any]:
     slots = detect_training_slots(canonical)
     events = detect_event_dialog_choices(canonical)
     affinity = detect_affinity_symbol(canonical)
-
-    if events:
-        screen_type = "event_dialog"
-    elif any(s["is_rainbow"] or s["has_hint"] for s in slots):
-        screen_type = "training"
-    elif affinity in ("◎", "○"):
-        screen_type = "parent_select"
-    else:
-        screen_type = "training"
+    screen_type = detect_screen_state(canonical, slots=slots, events=events, affinity=affinity)
+    skill_rows = detect_skill_rows(canonical) if screen_type == "skill_acquire" else []
 
     return {
         "ok": True,
@@ -516,4 +617,5 @@ def analyze_umamusume_screen(frame_jpeg_or_bgr: Any) -> dict[str, Any]:
         "training_slots": slots,
         "event_choices": events,
         "affinity_symbol": affinity,
+        "skill_rows": skill_rows,
     }
