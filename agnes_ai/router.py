@@ -5,10 +5,34 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import socket
+import time
 from typing import Any, Callable
+import urllib.parse
 import urllib.request
 
+import httpx2
 from openai import OpenAI
+
+_OLLAMA_TIMEOUT = httpx2.Timeout(15.0, connect=0.8)
+_TORRE_HEALTH_CACHE: tuple[bool, float] | None = None
+_TORRE_HEALTH_TTL = 45.0
+
+
+def check_torre_online(host: str = "192.168.0.167", port: int = 11434) -> bool:
+    global _TORRE_HEALTH_CACHE
+    now = time.monotonic()
+    if _TORRE_HEALTH_CACHE is not None:
+        status, ts = _TORRE_HEALTH_CACHE
+        if now - ts < _TORRE_HEALTH_TTL:
+            return status
+    try:
+        with socket.create_connection((host, port), timeout=0.3):
+            _TORRE_HEALTH_CACHE = (True, now)
+            return True
+    except OSError:
+        _TORRE_HEALTH_CACHE = (False, now)
+        return False
 
 
 
@@ -38,6 +62,10 @@ class ModelRouter:
             "OLLAMA_TORRE_URL",
             os.getenv("OLLAMA_REMOTE_URL", "http://192.168.0.167:11434"),
         ).strip().rstrip("/")
+        parsed_torre = urllib.parse.urlparse(self.torre_url)
+        self.torre_host = parsed_torre.hostname or "192.168.0.167"
+        self.torre_port = parsed_torre.port or 11434
+
         self.local_url = os.getenv(
             "OLLAMA_LOCAL_URL",
             os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
@@ -141,21 +169,35 @@ class ModelRouter:
         tier, is_code = self.classify_tier(user_message, es_voz=es_voz)
         num_predict = {1: 140, 2: 700, 3: 2048}[tier]
 
-        torre_models = self.probe_ollama(self.torre_url, timeout=0.4)
-        if torre_models:
-            model = self._pick_model_for_tier(tier, is_code, torre_models)
-            num_ctx = 16384 if tier == 3 else None
+        if self.node_name == "laptop" and tier == 1:
+            target_url = "http://127.0.0.1:11434"
             return RouteDecision(
-                provider="ollama_torre",
-                node_name="torre",
-                base_url=self.torre_url,
-                model=model,
-                tier=tier,
-                is_code=is_code,
+                provider="ollama_local",
+                node_name="laptop",
+                base_url=target_url,
+                model=self.tier1_model or "llama3.2:latest",
+                tier=1,
+                is_code=False,
                 num_predict=num_predict,
-                num_ctx=num_ctx,
-                client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama", timeout=15.0, max_retries=0),
+                client=OpenAI(base_url=f"{target_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
             )
+
+        if check_torre_online(self.torre_host, self.torre_port):
+            torre_models = self.probe_ollama(self.torre_url, timeout=0.4)
+            if torre_models:
+                model = self._pick_model_for_tier(tier, is_code, torre_models)
+                num_ctx = 16384 if tier == 3 else None
+                return RouteDecision(
+                    provider="ollama_torre",
+                    node_name="torre",
+                    base_url=self.torre_url,
+                    model=model,
+                    tier=tier,
+                    is_code=is_code,
+                    num_predict=num_predict,
+                    num_ctx=num_ctx,
+                    client=OpenAI(base_url=f"{self.torre_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
+                )
 
         local_models = self.probe_ollama(self.local_url, timeout=0.3)
         if local_models:
@@ -170,7 +212,7 @@ class ModelRouter:
                 is_code=is_code,
                 num_predict=num_predict,
                 num_ctx=num_ctx,
-                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama", timeout=15.0, max_retries=0),
+                client=OpenAI(base_url=f"{self.local_url}/v1", api_key="ollama", timeout=_OLLAMA_TIMEOUT, max_retries=0),
             )
 
         if self.oci_enabled:
@@ -183,7 +225,7 @@ class ModelRouter:
                     tier=tier,
                     is_code=is_code,
                     num_predict=num_predict,
-                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key, timeout=15.0, max_retries=0),
+                    client=OpenAI(base_url=self.oci_api_base_url, api_key=self.oci_api_key, timeout=_OLLAMA_TIMEOUT, max_retries=0),
                 )
             if self.oci_config_file and self.oci_compartment_id and self.oci_model_id:
                 return RouteDecision(

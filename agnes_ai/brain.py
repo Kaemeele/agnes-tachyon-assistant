@@ -57,7 +57,11 @@ from .tools import (
     crear_archivo_proyecto,
     detener_modo_jugador,
     ejecutar_comando_sistema,
+    git_repo_safe,
     iniciar_modo_jugador,
+    resolve_read_path,
+    resolve_write_path,
+    sanitize_output,
 )
 
 
@@ -378,28 +382,10 @@ class AgnesBrain:
         if not raw:
             return None
         candidate = Path(raw)
-        if candidate.is_absolute():
-            resolved = candidate.resolve()
-            if _is_system_blocked(resolved):
-                return None
-            if WORKSPACE_ROOT in resolved.parents or resolved == WORKSPACE_ROOT or resolved in self._attached_files:
-                return resolved
-            return None
-
-        ws_resolved = (WORKSPACE_ROOT / raw).resolve()
-        if not _is_system_blocked(ws_resolved) and (
-            WORKSPACE_ROOT in ws_resolved.parents or ws_resolved == WORKSPACE_ROOT
-        ) and ws_resolved.exists():
-            return ws_resolved
-
-        rel_cwd = candidate.resolve()
-        if not _is_system_blocked(rel_cwd) and rel_cwd in self._attached_files:
-            return rel_cwd
-
         for attached in self._attached_files:
-            if attached.name == candidate.name:
+            if attached == candidate or attached.name == candidate.name:
                 return attached
-        return None
+        return resolve_read_path(raw)
 
     def _leer_archivo_universal(
         self,
@@ -447,7 +433,7 @@ class AgnesBrain:
                     "ok": True,
                     "formato": "pdf",
                     "total_paginas": total_pages,
-                    "contenido": out,
+                    "contenido": sanitize_output(out),
                 }
                 if next_page:
                     res["continuacion"] = f"Llama de nuevo con pagina_inicio={next_page}."
@@ -465,7 +451,7 @@ class AgnesBrain:
                 full_text = "\n".join(parts)
                 offset = max(0, (start - 1) * limit)
                 snippet = full_text[offset : offset + limit]
-                res = {"ok": True, "formato": "docx", "contenido": snippet}
+                res = {"ok": True, "formato": "docx", "contenido": sanitize_output(snippet)}
                 if offset + limit < len(full_text):
                     res["continuacion"] = f"Llama con pagina_inicio={start + 1} para continuar."
                 return res
@@ -489,7 +475,7 @@ class AgnesBrain:
                 return {
                     "ok": True,
                     "formato": "xlsx",
-                    "contenido": full_text[:limit],
+                    "contenido": sanitize_output(full_text[:limit]),
                     "truncado": len(full_text) > limit,
                 }
 
@@ -507,7 +493,7 @@ class AgnesBrain:
                 return {
                     "ok": True,
                     "formato": "csv",
-                    "contenido": full_text[:limit],
+                    "contenido": sanitize_output(full_text[:limit]),
                     "truncado": len(full_text) > limit,
                 }
 
@@ -536,7 +522,7 @@ class AgnesBrain:
                 "ok": True,
                 "formato": ext or "text",
                 "total_lineas": total_lines,
-                "contenido": "\n".join(numbered),
+                "contenido": sanitize_output("\n".join(numbered)),
             }
             if next_line:
                 res["continuacion"] = f"Llama de nuevo con pagina_inicio={next_line}."
@@ -770,6 +756,18 @@ class AgnesBrain:
                 continue
         return None
 
+    @staticmethod
+    def _clean_critic_leak(text: str) -> str:
+        if not text:
+            return ""
+        match = re.search(r"\*{0,2}Versi[oó]n mejorada\*{0,2}\s*:?\s*([\s\S]*)", text, re.IGNORECASE)
+        if match:
+            extracted = match.group(1).strip()
+            if extracted:
+                return extracted
+        cleaned = re.sub(r"^\*{0,2}Auditor[ií]a del borrador\*{0,2}\s*:?[\s\S]*?(?=\n\n|$)", "", text, flags=re.IGNORECASE).strip()
+        return cleaned or text
+
     def _critica_cruzada(self, user_message: str, draft: str, actor_provider: str) -> str:
         """Auditoría silenciosa Actor-Critic (timeout 7s) conservando la personalidad de Agnes."""
         critic_prompt = (
@@ -778,12 +776,15 @@ class AgnesBrain:
             "y verifica que priorice soluciones gratuitas/Open Source.\n"
             "REGLA OBLIGATORIA DE TONO: Conserva intacta la personalidad brillante, excéntrica y teatral de Agnes Tachyon "
             "en español latinoamericano neutro (ej. '¡Jajaja!', 'mi conejillo de indias', exclamaciones `¡... !`). "
-            "NO la vuelvas robótica ni neutra. Devuelve SOLO la respuesta final mejorada para el usuario.\n\n"
+            "PROHIBICIÓN ESTRICTA: NO incluyas encabezados como '**Auditoría del borrador**', '**Versión mejorada**' "
+            "ni razonamiento interno. Devuelve ÚNICAMENTE la respuesta final mejorada para el usuario.\n\n"
             f"CONSULTA DEL USUARIO:\n{user_message}\n\n"
             f"BORRADOR DEL ACTOR:\n{draft}"
         )
         refined = self._quick_llm_call(critic_prompt, exclude_provider=actor_provider, timeout_sec=7.0)
-        return refined or draft
+        if not refined:
+            return draft
+        return self._clean_critic_leak(refined)
 
     def _aprender_de_interaccion(self, user_message: str, final_reply: str) -> None:
         """Extrae en segundo plano 1 regla clara y la guarda sin duplicados en lecciones_aprendidas."""
@@ -1452,6 +1453,16 @@ class AgnesBrain:
         return None
 
     def _abrir_programa(self, nombre_app: str) -> dict[str, Any]:
+        clean = re.sub(r"^(?:la\s+|el\s+)?(?:carpeta|directorio|folder)\s+", "", nombre_app, flags=re.IGNORECASE).strip()
+        for cand in (nombre_app, clean):
+            target_dir = resolve_read_path(cand)
+            if target_dir is not None and target_dir.exists() and target_dir.is_dir():
+                try:
+                    subprocess.Popen(["explorer", str(target_dir)])
+                    return {"ok": True, "programa": f"explorer {target_dir}"}
+                except Exception as exc:
+                    return {"ok": False, "error": f"No se pudo abrir la carpeta '{target_dir}': {exc}"}
+
         resolved = self._resolve_program_path(nombre_app)
         if not resolved:
             return {"ok": False, "error": f"No se encontró ninguna aplicación instalada que coincida con '{nombre_app}'."}
@@ -1494,12 +1505,20 @@ class AgnesBrain:
         ruta_destino: str = "",
         contenido: str = "",
     ) -> dict[str, Any]:
-        src = _resolve_in_workspace(ruta_origen)
-        if src is None:
-            return {
-                "ok": False,
-                "error": f"Ruta bloqueada o fuera de WORKSPACE_ROOT ({WORKSPACE_ROOT}).",
-            }
+        if accion in ("write", "move", "mkdir"):
+            src = resolve_write_path(ruta_origen)
+            if src is None:
+                return {
+                    "ok": False,
+                    "error": "Ruta rechazada: solo se permite escribir o modificar dentro de workspace_proyectos.",
+                }
+        else:
+            src = resolve_read_path(ruta_origen)
+            if src is None:
+                return {
+                    "ok": False,
+                    "error": "Ruta rechazada: fuera de áreas permitidas o archivo sensible.",
+                }
 
         outside_safe_sandbox = WORKSPACE_DIR.resolve() not in src.parents and src != WORKSPACE_DIR.resolve()
 
@@ -1512,6 +1531,13 @@ class AgnesBrain:
             ]
             return {"ok": True, "ruta": str(src), "items": items}
 
+        if accion == "open":
+            try:
+                subprocess.Popen(["explorer", str(src)])
+                return {"ok": True, "abierto": str(src)}
+            except Exception as exc:
+                return {"ok": False, "error": f"No se pudo abrir '{src}': {exc}"}
+
         if accion == "mkdir":
             src.mkdir(parents=True, exist_ok=True)
             return {"ok": True, "creado": str(src)}
@@ -1520,7 +1546,7 @@ class AgnesBrain:
             if not src.is_file():
                 return {"ok": False, "error": "El archivo no existe."}
             text = src.read_text(encoding="utf-8", errors="ignore")
-            return {"ok": True, "ruta": str(src), "contenido": text[:8000]}
+            return {"ok": True, "ruta": str(src), "contenido": sanitize_output(text[:8000])}
 
         if accion == "write":
             if src.exists() and outside_safe_sandbox:
@@ -1534,9 +1560,9 @@ class AgnesBrain:
             return {"ok": True, "ruta": str(src), "bytes": len(contenido.encode("utf-8"))}
 
         if accion == "move":
-            dst = _resolve_in_workspace(ruta_destino)
+            dst = resolve_write_path(ruta_destino)
             if dst is None:
-                return {"ok": False, "error": "Ruta destino bloqueada o fuera de WORKSPACE_ROOT."}
+                return {"ok": False, "error": "Ruta destino rechazada: solo se permite dentro de workspace_proyectos."}
             if not src.exists():
                 return {"ok": False, "error": "El origen no existe."}
             outside_dst = WORKSPACE_DIR.resolve() not in dst.parents and dst != WORKSPACE_DIR.resolve()
@@ -1622,6 +1648,15 @@ class AgnesBrain:
             return self._obtener_info_sistema()
         if name == "revisar_git_diff":
             return self._revisar_git_diff(carpeta_proyecto=str(args.get("carpeta_proyecto", ".")))
+        if name == "git_repo":
+            archivos = args.get("archivos")
+            if not isinstance(archivos, list):
+                archivos = None
+            return git_repo_safe(
+                accion=str(args.get("accion", "status")),
+                archivos=archivos,
+                mensaje=str(args.get("mensaje", "")),
+            )
         if name == "automatizar_teclado_gui":
             return self._automatizar_teclado_gui(
                 accion=str(args.get("accion", "write")),
@@ -1637,7 +1672,19 @@ class AgnesBrain:
         if name == "reproducir_algoritmo_youtube":
             return self._reproducir_algoritmo_youtube(categoria=str(args.get("categoria", "")))
         if name == "abrir_programa":
-            return self._abrir_programa(nombre_app=str(args.get("nombre_app", "")))
+            target_app = str(args.get("nombre_app", "")).strip()
+            if target_app.lower() in ("explorer", "explorer.exe", "explorador", ""):
+                last_msg = getattr(self._tls, "current_user_message", "")
+                m_dir = re.search(r"(?:carpeta|directorio|folder|en|repo|repositorio)\s+([A-Za-z0-9_\-\.\/]+)", last_msg, re.IGNORECASE)
+                if m_dir:
+                    p = resolve_read_path(m_dir.group(1))
+                    if p and p.is_dir():
+                        target_app = str(p)
+                elif "github" in last_msg.lower():
+                    p = resolve_read_path("GitHub")
+                    if p and p.is_dir():
+                        target_app = str(p)
+            return self._abrir_programa(nombre_app=target_app)
         if name == "ejecutar_script_blender":
             return self._ejecutar_script_blender(
                 script_code=str(args.get("script_code", "")),
@@ -1825,6 +1872,7 @@ class AgnesBrain:
             (("pantalla", "ves", "ventana", "captura"), {"capturar_pantalla", "obtener_ventana_activa", "analizar_ventana_principal"}),
             (("comando", "powershell", "cmd", "terminal", "sistema"), {"ejecutar_comando_sistema", "ejecutar_comando_proyecto", "obtener_info_sistema"}),
             (("archivo", "carpeta", "crea", "crear", "escribe", "código", "codigo", "script"), {"crear_archivo_proyecto", "gestionar_archivos", "leer_archivo_universal"}),
+            (("git", "commit", "diff", "status", "repositorio", "repo"), {"git_repo", "revisar_git_diff"}),
             (("busca", "buscar", "web", "google", "internet"), {"buscar_web"}),
             (("juega", "jugar", "detén", "deten", "modo jugador"), {"iniciar_modo_jugador", "detener_modo_jugador"}),
         )
@@ -2064,7 +2112,7 @@ class AgnesBrain:
         text = user_text.strip()
         low = text.lower()
 
-        m_open = re.match(r"^(?:abre|inicia|ejecuta)\s+(.+)$", low)
+        m_open = re.match(r"^(?:abre|inicia|ejecuta)(?:\s+y\s+mu[eé]strame)?\s+(.+)$", low)
         if m_open:
             app_name = m_open.group(1).strip(" .!?\"'")
             res = self._abrir_programa(app_name)
@@ -2144,6 +2192,7 @@ class AgnesBrain:
 
         with self._ask_lock:
             self._tls.confirm_callback = confirm_callback
+            self._tls.current_user_message = user_message
             self._tls.executed_tools = []
             self._tls.executed_urls = {}
             try:
@@ -2282,9 +2331,11 @@ class AgnesBrain:
                 self._fallback_media_if_missed(user_message)
 
                 final_reply = draft
+                executed = list(dict.fromkeys(getattr(self._tls, "executed_tools", [])))
                 is_technical = self._is_complex_technical_query(user_message)
-                if self.enable_debate and not es_voz and (is_technical or len(draft.strip()) < 12):
+                if self.enable_debate and not es_voz and not executed and (is_technical or len(draft.strip()) < 12):
                     final_reply = self._critica_cruzada(user_message, draft, actor_provider)
+                final_reply = self._clean_critic_leak(final_reply)
 
                 if route_decision is not None:
                     ModelRouter.emit_tier_notices(
