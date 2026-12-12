@@ -1646,6 +1646,10 @@ class AgnesBrain:
         if isinstance(executed, list):
             executed.append(name)
         res = self._dispatch_tool(name, args)
+        if isinstance(res, dict):
+            results = getattr(self._tls, "executed_results", None)
+            if isinstance(results, dict):
+                results[name] = res
         if name in ("reproducir_youtube", "reproducir_algoritmo_youtube") and res.get("url"):
             urls = getattr(self._tls, "executed_urls", None)
             if isinstance(urls, dict):
@@ -1752,8 +1756,10 @@ class AgnesBrain:
             return configurar_perfil_umamusume(instruccion=str(args.get("instruccion", "")))
         if name == "analizar_turno_umamusume":
             modo = str(args.get("modo_ejecucion") or args.get("modo") or "recomendar")
+            max_pasos = int(args.get("max_pasos") or (4 if modo == "asistir" else 1))
             return self.game_copilot.analizar_turno_umamusume(
-                modo_ejecucion=modo
+                modo_ejecucion=modo,
+                max_pasos=max_pasos,
             )
         if name == "guardar_estrategia_juego":
             return self.game_copilot.aprender_estrategia_juego(
@@ -2227,6 +2233,7 @@ class AgnesBrain:
             self._tls.current_user_message = user_message
             self._tls.executed_tools = []
             self._tls.executed_urls = {}
+            self._tls.executed_results = {}
             try:
                 errors: list[str] = []
                 draft: str | None = None
@@ -2364,9 +2371,22 @@ class AgnesBrain:
                         host = socket.gethostname()
                         urls = getattr(self._tls, "executed_urls", {})
                         labels = [f"{t} ({urls[t]})" if t in urls else t for t in executed]
+                        media_tools = {"reproducir_youtube", "reproducir_algoritmo_youtube"}
+                        if any(t in media_tools for t in executed):
+                            msg = "¡Listo, conejillo de indias! Ya puse tu reproducción en YouTube."
+                        else:
+                            last_name = executed[-1]
+                            last_res = getattr(self._tls, "executed_results", {}).get(last_name, {})
+                            msg = (
+                                last_res.get("mensaje")
+                                or last_res.get("accion_ejecutada")
+                                or last_res.get("recomendacion")
+                                or last_res.get("salida")
+                                or last_res.get("resultado")
+                                or f"Operación completada con éxito mediante '{last_name}'."
+                            )
                         return (
-                            "¡Listo, conejillo de indias! Ya puse tu reproducción en YouTube."
-                            f"\n\n⚙️ _Ejecutado en {host}: {', '.join(labels)}_"
+                            f"{msg}\n\n⚙️ _Ejecutado en {host}: {', '.join(labels)}_"
                         )
                     raise RuntimeError("Todos los proveedores fallaron: " + " | ".join(errors))
 
@@ -2410,3 +2430,4 @@ class AgnesBrain:
                 self._tls.confirm_callback = None
                 self._tls.executed_tools = []
                 self._tls.executed_urls = {}
+                self._tls.executed_results = {}

@@ -640,6 +640,10 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
                     "enum": ["recomendar", "asistir"],
                     "description": "Modo de operación: 'recomendar' (devuelve sugerencia por chat/voz) o 'asistir' (realiza click asistido con pydirectinput).",
                 },
+                "max_pasos": {
+                    "type": "integer",
+                    "description": "Número máximo de pasos encadenados automáticos en modo asistir (ej. 1 a 4) para avanzar por Home, modales de reanudar o skills.",
+                },
             },
             "required": [],
             "additionalProperties": False,

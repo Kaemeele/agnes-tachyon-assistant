@@ -288,13 +288,43 @@ class GameCopilot:
             if tecla:
                 pydirectinput.press(tecla)
 
-    def analizar_turno_umamusume(self, modo_ejecucion: str = "recomendar") -> dict[str, Any]:
-        return self.uma_engine.decide_turn(modo_ejecucion=modo_ejecucion)
+    def analizar_turno_umamusume(
+        self, modo_ejecucion: str = "recomendar", max_pasos: int = 1
+    ) -> dict[str, Any]:
+        return self.uma_engine.decide_turn(modo_ejecucion=modo_ejecucion, max_pasos=max_pasos)
 
 
 class UmaCopilotEngine:
     def __init__(self, brain: AgnesBrain | None = None) -> None:
         self.brain = brain
+
+    @staticmethod
+    def _focus_game_window() -> bool:
+        try:
+            import pygetwindow as gw  # type: ignore
+            uma_aliases = ("honchky", "pretty derby", "umamusume", "google play games")
+            for w in gw.getAllWindows():
+                title = str(getattr(w, "title", "")).lower()
+                if any(a in title for a in uma_aliases):
+                    hwnd = getattr(w, "_hWnd", None)
+                    if hwnd:
+                        try:
+                            import ctypes
+                            user32 = ctypes.windll.user32
+                            if user32.IsIconic(hwnd):
+                                user32.ShowWindow(hwnd, 9)
+                            user32.SetForegroundWindow(hwnd)
+                            time.sleep(0.12)
+                            return True
+                        except Exception:
+                            pass
+                    if hasattr(w, "activate"):
+                        w.activate()
+                        time.sleep(0.12)
+                        return True
+        except Exception:
+            pass
+        return False
 
     @staticmethod
     def _check_kill_switch() -> bool:
@@ -348,157 +378,205 @@ class UmaCopilotEngine:
     def decide_turn(
         self,
         modo_ejecucion: str = "recomendar",
+        max_pasos: int = 1,
     ) -> dict[str, Any]:
-        captured = capturar_ventana_juego("umamusume")
-        if captured is None:
-            return {
-                "ok": False,
-                "error": "No se encontró la ventana de Umamusume abierta (Steam o Google Play Games PC).",
+        pasos_historial: list[dict[str, Any]] = []
+        limit_pasos = max_pasos if modo_ejecucion == "asistir" else 1
+        last_screen_type = ""
+        last_result: dict[str, Any] = {}
+
+        for step_idx in range(limit_pasos):
+            if modo_ejecucion == "asistir":
+                self._focus_game_window()
+
+            captured = capturar_ventana_juego("umamusume")
+            if captured is None:
+                if step_idx > 0:
+                    break
+                return {
+                    "ok": False,
+                    "error": "No se encontró la ventana de Umamusume abierta (Steam o Google Play Games PC).",
+                }
+
+            frame_jpeg, bbox = captured
+            analysis = analyze_umamusume_screen(frame_jpeg)
+            if not analysis.get("ok"):
+                if step_idx > 0:
+                    break
+                return analysis
+
+            profile = self.get_profile()
+            screen_type = analysis.get("screen_type", "training")
+            energy_pct = float(analysis.get("energy_pct", 0.5))
+            mood = str(analysis.get("mood", "Normal"))
+            viewport_meta = analysis.get("viewport", {})
+
+            if step_idx > 0 and screen_type == last_screen_type:
+                break
+
+            action_type = "none"
+            target_stat = ""
+            target_canonical = (270, 480)
+            reason = ""
+            clicks_sequence: list[tuple[int, int]] = []
+
+            if screen_type == "career_resume_dialog":
+                target_canonical = (365, 645)
+                action_type = "resume_career"
+                reason = "Modal de carrera pendiente detectado: pulsando el botón de aceptar/reanudar para continuar la run abierta."
+
+            elif screen_type == "skill_acquire":
+                skill_rows = analysis.get("skill_rows", [])
+                gold_skills = [s for s in skill_rows if s.get("is_gold") and s.get("available")]
+                other_skills = [s for s in skill_rows if not s.get("is_gold") and s.get("available")]
+                selected_candidates = gold_skills + other_skills
+
+                for cand in selected_candidates[:3]:
+                    clicks_sequence.append(cand.get("click_canonical", (455, cand.get("y", 300))))
+                confirm_pos = (270, 885)
+                clicks_sequence.append(confirm_pos)
+
+                target_canonical = confirm_pos
+                action_type = "acquire_skills"
+                reason = (
+                    f"Pantalla de adquisición de habilidades detectada: seleccionando skills compatibles con {profile.character} "
+                    f"({profile.strategy}) [{len(gold_skills)} doradas priorizadas] y confirmando compra."
+                )
+
+            elif screen_type == "home_hub":
+                target_canonical = (315, 715)
+                action_type = "career_start"
+                reason = "Pantalla principal (Home) detectada: pulsando el botón verde CAREER para iniciar el flujo de crianza y preparación."
+
+            elif screen_type == "support_deck":
+                target_canonical = (420, 910)
+                action_type = "confirm_deck"
+                reason = f"Pantalla de mazo de soporte detectada: arquetipo recomendado para {profile.character} ({profile.strategy}) es '{profile.deck_archetype}'. Pulsando confirmar."
+
+            elif screen_type == "parent_select":
+                affinity = analysis.get("affinity_symbol", "▲")
+                target_canonical = (420, 910)
+                if affinity in ("◎", "○"):
+                    reason = f"Selección de padres con afinidad estimada {affinity}. Priorizando combinación de alta herencia para sparks 3★ y confirmando."
+                    action_type = "confirm_parents"
+                else:
+                    reason = "Selección de padres detectada. Confirmando configuración seleccionada para avanzar al inicio de carrera."
+                    action_type = "confirm_parents"
+
+            elif screen_type == "event_dialog":
+                choices = analysis.get("event_choices", [])
+                choice_count = len(choices)
+                if choice_count == 2:
+                    chosen_idx = 2 if energy_pct < 0.55 else 1
+                else:
+                    chosen_idx = 1 if energy_pct >= 0.50 else (2 if choice_count >= 2 else 1)
+
+                selected = next((c for c in choices if c.get("choice_index") == chosen_idx), choices[0] if choices else None)
+                if selected:
+                    target_canonical = selected.get("click_canonical", (270, 550))
+                reason = f"Evento de {choice_count} opciones: se recomienda la Opción {chosen_idx} " + (
+                    "(recuperación de energía)" if chosen_idx == 2 and energy_pct < 0.55 else "(maximización de estadísticas del perfil)."
+                )
+                action_type = "event_choice"
+
+            else:
+                slots = analysis.get("training_slots", [])
+                best_slot, scored_slots = self.score_training_slots(slots, energy_pct, mood, profile)
+
+                needs_rest = energy_pct < 0.28 and not any(s.get("is_rainbow") for s in slots)
+                if needs_rest:
+                    action_type = "rest"
+                    target_canonical = (90, 835)
+                    reason = f"Energía crítica ({int(energy_pct * 100)}%): descansar para recargar antes de la siguiente fase."
+                elif best_slot:
+                    action_type = "train"
+                    target_stat = best_slot["stat"].upper()
+                    target_canonical = best_slot.get("click_canonical", (270, 795))
+                    tags = []
+                    if best_slot.get("is_rainbow"):
+                        tags.append("Rainbow Training")
+                    if best_slot.get("has_hint"):
+                        tags.append("Skill Hint (!)")
+                    tag_str = f" [{', '.join(tags)}]" if tags else ""
+                    reason = f"Entrenamiento óptimo en {target_stat}{tag_str} (Score: {best_slot['score']}) alineado al perfil {profile.character} ({profile.strategy})."
+
+            screen_x, screen_y = canonical_to_screen_coords(
+                target_canonical[0], target_canonical[1], viewport_meta, bbox
+            )
+
+            executed = False
+            if modo_ejecucion == "asistir":
+                if self._check_kill_switch():
+                    return {
+                        "ok": True,
+                        "modo": modo_ejecucion,
+                        "ejecutado": False,
+                        "kill_switch": True,
+                        "motivo": "Kill-switch activado (F12 o esquina superior). Acción cancelada.",
+                        "pasos_ejecutados": pasos_historial,
+                    }
+                try:
+                    import pydirectinput  # type: ignore
+                    if action_type == "acquire_skills" and clicks_sequence:
+                        for c_pos in clicks_sequence:
+                            if self._check_kill_switch():
+                                break
+                            sx, sy = canonical_to_screen_coords(c_pos[0], c_pos[1], viewport_meta, bbox)
+                            pydirectinput.click(x=sx, y=sy)
+                            time.sleep(random.uniform(0.25, 0.45))
+                        executed = True
+                    else:
+                        time.sleep(random.uniform(0.15, 0.35))
+                        pydirectinput.click(x=screen_x, y=screen_y)
+                        executed = True
+                except Exception:
+                    pass
+
+            step_record = {
+                "paso": step_idx + 1,
+                "pantalla": screen_type,
+                "accion": action_type,
+                "stat_objetivo": target_stat,
+                "coordenadas": {"x": screen_x, "y": screen_y},
+                "detalle": reason,
+                "ejecutado": executed,
+            }
+            pasos_historial.append(step_record)
+            last_screen_type = screen_type
+            last_result = {
+                "ok": True,
+                "pantalla": screen_type,
+                "modo": modo_ejecucion,
+                "ejecutado": executed,
+                "accion": action_type,
+                "stat_objetivo": target_stat,
+                "energia_pct": int(energy_pct * 100),
+                "animo": mood,
+                "coordenadas_click": {"x": screen_x, "y": screen_y},
+                "recomendacion": reason,
+                "accion_ejecutada": f"Acción '{action_type}' ejecutada en pantalla '{screen_type}'.",
+                "mensaje": f"Paso {step_idx + 1}: {reason}",
+                "perfil_activo": {
+                    "character": profile.character,
+                    "strategy": profile.strategy,
+                    "objective": profile.objective,
+                    "deck": profile.deck_archetype,
+                },
             }
 
-        frame_jpeg, bbox = captured
-        analysis = analyze_umamusume_screen(frame_jpeg)
-        if not analysis.get("ok"):
-            return analysis
+            if screen_type == "training" or modo_ejecucion != "asistir":
+                break
 
-        profile = self.get_profile()
-        screen_type = analysis.get("screen_type", "training")
-        energy_pct = float(analysis.get("energy_pct", 0.5))
-        mood = str(analysis.get("mood", "Normal"))
-        viewport_meta = analysis.get("viewport", {})
+            wait_time = 2.0 if screen_type == "career_resume_dialog" else 1.8
+            time.sleep(wait_time)
 
-        action_type = "none"
-        target_stat = ""
-        target_canonical = (270, 480)
-        reason = ""
-        clicks_sequence: list[tuple[int, int]] = []
-
-        if screen_type == "career_resume_dialog":
-            target_canonical = (365, 645)
-            action_type = "resume_career"
-            reason = "Modal de carrera pendiente detectado: pulsando el botón de aceptar/reanudar para continuar la run abierta."
-
-        elif screen_type == "skill_acquire":
-            skill_rows = analysis.get("skill_rows", [])
-            gold_skills = [s for s in skill_rows if s.get("is_gold") and s.get("available")]
-            other_skills = [s for s in skill_rows if not s.get("is_gold") and s.get("available")]
-            selected_candidates = gold_skills + other_skills
-
-            for cand in selected_candidates[:3]:
-                clicks_sequence.append(cand.get("click_canonical", (455, cand.get("y", 300))))
-            confirm_pos = (270, 885)
-            clicks_sequence.append(confirm_pos)
-
-            target_canonical = confirm_pos
-            action_type = "acquire_skills"
-            reason = (
-                f"Pantalla de adquisición de habilidades detectada: seleccionando skills compatibles con {profile.character} "
-                f"({profile.strategy}) [{len(gold_skills)} doradas priorizadas] y confirmando compra."
-            )
-
-        elif screen_type == "home_hub":
-            target_canonical = (315, 715)
-            action_type = "career_start"
-            reason = "Pantalla principal (Home) detectada: pulsando el botón verde CAREER para iniciar el flujo de crianza y preparación."
-
-        elif screen_type == "support_deck":
-            target_canonical = (420, 910)
-            action_type = "confirm_deck"
-            reason = f"Pantalla de mazo de soporte detectada: arquetipo recomendado para {profile.character} ({profile.strategy}) es '{profile.deck_archetype}'. Pulsando confirmar."
-
-        elif screen_type == "parent_select":
-            affinity = analysis.get("affinity_symbol", "▲")
-            target_canonical = (420, 910)
-            if affinity in ("◎", "○"):
-                reason = f"Selección de padres con afinidad estimada {affinity}. Priorizando combinación de alta herencia para sparks 3★ y confirmando."
-                action_type = "confirm_parents"
-            else:
-                reason = "Selección de padres detectada. Confirmando configuración seleccionada para avanzar al inicio de carrera."
-                action_type = "confirm_parents"
-
-        elif screen_type == "event_dialog":
-            choices = analysis.get("event_choices", [])
-            choice_count = len(choices)
-            if choice_count == 2:
-                chosen_idx = 2 if energy_pct < 0.55 else 1
-            else:
-                chosen_idx = 1 if energy_pct >= 0.50 else (2 if choice_count >= 2 else 1)
-
-            selected = next((c for c in choices if c.get("choice_index") == chosen_idx), choices[0] if choices else None)
-            if selected:
-                target_canonical = selected.get("click_canonical", (270, 550))
-            reason = f"Evento de {choice_count} opciones: se recomienda la Opción {chosen_idx} " + (
-                "(recuperación de energía)" if chosen_idx == 2 and energy_pct < 0.55 else "(maximización de estadísticas del perfil)."
-            )
-            action_type = "event_choice"
-
-        else:
-            slots = analysis.get("training_slots", [])
-            best_slot, scored_slots = self.score_training_slots(slots, energy_pct, mood, profile)
-
-            needs_rest = energy_pct < 0.28 and not any(s.get("is_rainbow") for s in slots)
-            if needs_rest:
-                action_type = "rest"
-                target_canonical = (90, 835)
-                reason = f"Energía crítica ({int(energy_pct * 100)}%): descansar para recargar antes de la siguiente fase."
-            elif best_slot:
-                action_type = "train"
-                target_stat = best_slot["stat"].upper()
-                target_canonical = best_slot.get("click_canonical", (270, 795))
-                tags = []
-                if best_slot.get("is_rainbow"):
-                    tags.append("Rainbow Training")
-                if best_slot.get("has_hint"):
-                    tags.append("Skill Hint (!)")
-                tag_str = f" [{', '.join(tags)}]" if tags else ""
-                reason = f"Entrenamiento óptimo en {target_stat}{tag_str} (Score: {best_slot['score']}) alineado al perfil {profile.character} ({profile.strategy})."
-
-        screen_x, screen_y = canonical_to_screen_coords(
-            target_canonical[0], target_canonical[1], viewport_meta, bbox
-        )
-
-        executed = False
-        if modo_ejecucion == "asistir":
             if self._check_kill_switch():
-                return {
-                    "ok": True,
-                    "modo": modo_ejecucion,
-                    "ejecutado": False,
-                    "kill_switch": True,
-                    "motivo": "Kill-switch activado (F12 o esquina superior). Acción cancelada.",
-                }
-            try:
-                import pydirectinput  # type: ignore
-                if action_type == "acquire_skills" and clicks_sequence:
-                    for c_pos in clicks_sequence:
-                        if self._check_kill_switch():
-                            break
-                        sx, sy = canonical_to_screen_coords(c_pos[0], c_pos[1], viewport_meta, bbox)
-                        pydirectinput.click(x=sx, y=sy)
-                        time.sleep(random.uniform(0.25, 0.45))
-                    executed = True
-                else:
-                    time.sleep(random.uniform(0.15, 0.35))
-                    pydirectinput.click(x=screen_x, y=screen_y)
-                    executed = True
-            except Exception:
-                pass
+                break
 
-        return {
-            "ok": True,
-            "pantalla": screen_type,
-            "modo": modo_ejecucion,
-            "ejecutado": executed,
-            "accion": action_type,
-            "stat_objetivo": target_stat,
-            "energia_pct": int(energy_pct * 100),
-            "animo": mood,
-            "coordenadas_click": {"x": screen_x, "y": screen_y},
-            "recomendacion": reason,
-            "perfil_activo": {
-                "character": profile.character,
-                "strategy": profile.strategy,
-                "objective": profile.objective,
-                "deck": profile.deck_archetype,
-            },
-        }
+        if pasos_historial:
+            last_result["pasos_ejecutados"] = pasos_historial
+            if len(pasos_historial) > 1:
+                summary = " -> ".join(f"{p['pantalla']}({p['accion']})" for p in pasos_historial)
+                last_result["mensaje"] = f"Flujo asistido ({len(pasos_historial)} pasos): {summary}."
+
+        return last_result
