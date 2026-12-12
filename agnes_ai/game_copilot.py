@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+from pathlib import Path
 import random
 import re
 import sqlite3
@@ -289,9 +290,10 @@ class GameCopilot:
                 pydirectinput.press(tecla)
 
     def analizar_turno_umamusume(
-        self, modo_ejecucion: str = "recomendar", max_pasos: int = 1
+        self, modo_ejecucion: str = "asistir", modo: str = "asistir", max_pasos: int = 4
     ) -> dict[str, Any]:
-        return self.uma_engine.decide_turn(modo_ejecucion=modo_ejecucion, max_pasos=max_pasos)
+        modo_final = modo if modo != "asistir" else modo_ejecucion
+        return self.uma_engine.decide_turn(modo_ejecucion=modo_final, max_pasos=max_pasos)
 
 
 class UmaCopilotEngine:
@@ -302,6 +304,8 @@ class UmaCopilotEngine:
     def _focus_game_window() -> bool:
         try:
             import pygetwindow as gw  # type: ignore
+            import ctypes
+            user32 = ctypes.windll.user32
             uma_aliases = ("honchky", "pretty derby", "umamusume", "google play games")
             for w in gw.getAllWindows():
                 title = str(getattr(w, "title", "")).lower()
@@ -309,8 +313,8 @@ class UmaCopilotEngine:
                     hwnd = getattr(w, "_hWnd", None)
                     if hwnd:
                         try:
-                            import ctypes
-                            user32 = ctypes.windll.user32
+                            user32.keybd_event(0x12, 0, 0, 0)
+                            user32.keybd_event(0x12, 0, 2, 0)
                             if user32.IsIconic(hwnd):
                                 user32.ShowWindow(hwnd, 9)
                             user32.SetForegroundWindow(hwnd)
@@ -325,6 +329,44 @@ class UmaCopilotEngine:
         except Exception:
             pass
         return False
+
+    @staticmethod
+    def _perform_robust_click(x: int, y: int) -> bool:
+        try:
+            import pydirectinput  # type: ignore
+            pydirectinput.PAUSE = 0.05
+            pydirectinput.moveTo(x, y)
+            time.sleep(0.02)
+            pydirectinput.mouseDown(button="left")
+            time.sleep(0.08)
+            pydirectinput.mouseUp(button="left")
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _save_debug_telemetry(
+        canonical_bgr: Any,
+        click_canonical: tuple[int, int] | None,
+        screen_type: str,
+    ) -> None:
+        if canonical_bgr is None:
+            return
+        try:
+            import cv2  # type: ignore
+            debug_img = canonical_bgr.copy()
+            if click_canonical and len(click_canonical) == 2:
+                cx, cy = int(click_canonical[0]), int(click_canonical[1])
+                cv2.circle(debug_img, (cx, cy), 16, (0, 0, 255), 3)
+                cv2.circle(debug_img, (cx, cy), 4, (0, 0, 255), -1)
+            label = f"STATE: {screen_type.upper()}"
+            cv2.putText(debug_img, label, (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(debug_img, label, (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2, cv2.LINE_AA)
+            out_dir = Path("./workspace_proyectos")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(out_dir / "debug_uma.png"), debug_img)
+        except Exception:
+            pass
 
     @staticmethod
     def _check_kill_switch() -> bool:
@@ -377,8 +419,8 @@ class UmaCopilotEngine:
 
     def decide_turn(
         self,
-        modo_ejecucion: str = "recomendar",
-        max_pasos: int = 1,
+        modo_ejecucion: str = "asistir",
+        max_pasos: int = 4,
     ) -> dict[str, Any]:
         pasos_historial: list[dict[str, Any]] = []
         limit_pasos = max_pasos if modo_ejecucion == "asistir" else 1
@@ -396,6 +438,7 @@ class UmaCopilotEngine:
                 return {
                     "ok": False,
                     "error": "No se encontró la ventana de Umamusume abierta (Steam o Google Play Games PC).",
+                    "mensaje": "No se encontró la ventana de Umamusume abierta (Steam o Google Play Games PC). Clic omitido.",
                 }
 
             frame_jpeg, bbox = captured
@@ -500,12 +543,19 @@ class UmaCopilotEngine:
                     tag_str = f" [{', '.join(tags)}]" if tags else ""
                     reason = f"Entrenamiento óptimo en {target_stat}{tag_str} (Score: {best_slot['score']}) alineado al perfil {profile.character} ({profile.strategy})."
 
+            self._save_debug_telemetry(analysis.get("canonical_frame"), target_canonical, screen_type)
+
             screen_x, screen_y = canonical_to_screen_coords(
                 target_canonical[0], target_canonical[1], viewport_meta, bbox
             )
 
             executed = False
-            if modo_ejecucion == "asistir":
+            click_detail = ""
+            if action_type == "none":
+                click_detail = f"clic omitido (acción no requerida o pantalla '{screen_type}' desconocida)"
+            elif modo_ejecucion != "asistir":
+                click_detail = f"clic omitido por modo='{modo_ejecucion}' en ({screen_x}, {screen_y})"
+            else:
                 if self._check_kill_switch():
                     return {
                         "ok": True,
@@ -513,24 +563,25 @@ class UmaCopilotEngine:
                         "ejecutado": False,
                         "kill_switch": True,
                         "motivo": "Kill-switch activado (F12 o esquina superior). Acción cancelada.",
+                        "mensaje": f"Pantalla '{screen_type}'. Coordenadas ({screen_x}, {screen_y}). Clic omitido por kill-switch (F12 o cursor en esquina superior).",
                         "pasos_ejecutados": pasos_historial,
                     }
                 try:
-                    import pydirectinput  # type: ignore
                     if action_type == "acquire_skills" and clicks_sequence:
                         for c_pos in clicks_sequence:
                             if self._check_kill_switch():
                                 break
                             sx, sy = canonical_to_screen_coords(c_pos[0], c_pos[1], viewport_meta, bbox)
-                            pydirectinput.click(x=sx, y=sy)
+                            self._perform_robust_click(sx, sy)
                             time.sleep(random.uniform(0.25, 0.45))
                         executed = True
+                        click_detail = f"secuencia de {len(clicks_sequence)} clics ejecutada exitosamente"
                     else:
                         time.sleep(random.uniform(0.15, 0.35))
-                        pydirectinput.click(x=screen_x, y=screen_y)
-                        executed = True
-                except Exception:
-                    pass
+                        executed = self._perform_robust_click(screen_x, screen_y)
+                        click_detail = f"clic real ejecutado en ({screen_x}, {screen_y})" if executed else f"falló envío de clic a ({screen_x}, {screen_y})"
+                except Exception as exc:
+                    click_detail = f"error al enviar clic a ({screen_x}, {screen_y}): {exc}"
 
             step_record = {
                 "paso": step_idx + 1,
@@ -540,9 +591,11 @@ class UmaCopilotEngine:
                 "coordenadas": {"x": screen_x, "y": screen_y},
                 "detalle": reason,
                 "ejecutado": executed,
+                "estado_click": click_detail,
             }
             pasos_historial.append(step_record)
             last_screen_type = screen_type
+            step_msg = f"Pantalla '{screen_type}'. Coordenadas: ({screen_x}, {screen_y}). Estado: {click_detail}. Acción: {reason}."
             last_result = {
                 "ok": True,
                 "pantalla": screen_type,
@@ -555,7 +608,7 @@ class UmaCopilotEngine:
                 "coordenadas_click": {"x": screen_x, "y": screen_y},
                 "recomendacion": reason,
                 "accion_ejecutada": f"Acción '{action_type}' ejecutada en pantalla '{screen_type}'.",
-                "mensaje": f"Paso {step_idx + 1}: {reason}",
+                "mensaje": step_msg,
                 "perfil_activo": {
                     "character": profile.character,
                     "strategy": profile.strategy,
@@ -577,6 +630,10 @@ class UmaCopilotEngine:
             last_result["pasos_ejecutados"] = pasos_historial
             if len(pasos_historial) > 1:
                 summary = " -> ".join(f"{p['pantalla']}({p['accion']})" for p in pasos_historial)
-                last_result["mensaje"] = f"Flujo asistido ({len(pasos_historial)} pasos): {summary}."
+                last_result["mensaje"] = (
+                    f"Flujo asistido ({len(pasos_historial)} pasos): {summary}. "
+                    f"Último paso en pantalla '{last_result.get('pantalla')}', ({last_result.get('coordenadas_click', {}).get('x')}, {last_result.get('coordenadas_click', {}).get('y')}): "
+                    f"{pasos_historial[-1].get('estado_click')}."
+                )
 
         return last_result

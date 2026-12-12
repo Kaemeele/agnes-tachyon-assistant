@@ -5,6 +5,15 @@ from __future__ import annotations
 import io
 from typing import TYPE_CHECKING, Any
 
+try:
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        ctypes.windll.user32.SetProcessDPIAware()
+except Exception:
+    pass
+
 from google.genai import types as genai_types
 import mss
 from PIL import Image
@@ -618,4 +627,5 @@ def analyze_umamusume_screen(frame_jpeg_or_bgr: Any) -> dict[str, Any]:
         "event_choices": events,
         "affinity_symbol": affinity,
         "skill_rows": skill_rows,
+        "canonical_frame": canonical,
     }

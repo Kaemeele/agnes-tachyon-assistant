@@ -630,19 +630,21 @@ FUNCTION_SPECS: list[dict[str, Any]] = [
         "name": "analizar_turno_umamusume",
         "description": (
             "Captura la ventana de Umamusume (Steam o Google Play Games PC), normaliza el viewport 9:16 y evalúa el turno actual "
-            "(entrenamiento con rainbow/hints, eventos o selección de padres) recomendando o ejecutando la mejor decisión."
+            "(entrenamiento con rainbow/hints, eventos o selección de padres) ejecutando la acción asistida en pantalla."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "modo_ejecucion": {
                     "type": "string",
-                    "enum": ["recomendar", "asistir"],
-                    "description": "Modo de operación: 'recomendar' (devuelve sugerencia por chat/voz) o 'asistir' (realiza click asistido con pydirectinput).",
+                    "enum": ["asistir", "recomendar"],
+                    "default": "asistir",
+                    "description": "Modo de operación: 'asistir' (por defecto, ejecuta clic asistido con pydirectinput) o 'recomendar' (solo devuelve sugerencia).",
                 },
                 "max_pasos": {
                     "type": "integer",
-                    "description": "Número máximo de pasos encadenados automáticos en modo asistir (ej. 1 a 4) para avanzar por Home, modales de reanudar o skills.",
+                    "default": 4,
+                    "description": "Número máximo de pasos encadenados automáticos en modo asistir (1 a 4). Por defecto 4 para avanzar por Home, modales y skills hasta entrenamiento.",
                 },
             },
             "required": [],
@@ -977,6 +979,20 @@ def configurar_perfil_umamusume(instruccion: str) -> dict[str, Any]:
         "perfil": asdict(profile),
         "mensaje": f"Perfil de entrenamiento configurado para {profile.character} ({profile.strategy}, {profile.distance}, {profile.surface}) - Objetivo: {profile.objective}.",
     }
+
+
+def analizar_turno_umamusume(
+    modo_ejecucion: str = "asistir",
+    modo: str = "asistir",
+    max_pasos: int = 4,
+    copilot: Any = None,
+) -> dict[str, Any]:
+    modo_final = modo if modo != "asistir" else modo_ejecucion
+    if copilot is not None:
+        return copilot.analizar_turno_umamusume(modo_ejecucion=modo_final, max_pasos=max_pasos)
+    from .game_copilot import GameCopilot
+    cop = GameCopilot()
+    return cop.analizar_turno_umamusume(modo_ejecucion=modo_final, max_pasos=max_pasos)
 
 
 def _resolve_in_workspace(rel_or_path: str, for_write: bool = False) -> Path | None:

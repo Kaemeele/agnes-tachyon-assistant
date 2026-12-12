@@ -1755,8 +1755,8 @@ class AgnesBrain:
             from .tools import configurar_perfil_umamusume
             return configurar_perfil_umamusume(instruccion=str(args.get("instruccion", "")))
         if name == "analizar_turno_umamusume":
-            modo = str(args.get("modo_ejecucion") or args.get("modo") or "recomendar")
-            max_pasos = int(args.get("max_pasos") or (4 if modo == "asistir" else 1))
+            modo = str(args.get("modo_ejecucion") or args.get("modo") or "asistir")
+            max_pasos = int(args.get("max_pasos") or 4)
             return self.game_copilot.analizar_turno_umamusume(
                 modo_ejecucion=modo,
                 max_pasos=max_pasos,
